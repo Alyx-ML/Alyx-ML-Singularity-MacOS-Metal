@@ -1,0 +1,28 @@
+# This repository holds no game files and no game code.
+# The translated game code is the game's code: never commit it.
+
+# Build output: build/gen holds the translated game code, build/Override the changed menu package of the game.
+/build/
+
+# Game files and translated output, wherever they are.
+*.exe
+*.dll
+*.xxx
+*.bik
+*.msi
+*.cab
+*.o
+*.a
+*.pkl
+*.pickle
+*.log
+
+# Local tool state.
+# local.mk: the make settings of one development Mac (for example LOGGING := 1)
+local.mk
+__pycache__/
+.claude/
+.DS_Store
+
+# Development notes: never in git
+NOTES.md

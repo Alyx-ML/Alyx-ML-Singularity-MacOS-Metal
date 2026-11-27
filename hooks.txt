@@ -1,0 +1,10 @@
+# Calls from the translated code of Singularity.exe into the runtime (tools/translate.py --hooks).
+# Each line: the address of an instruction, then the runtime function. The function runs before the instruction,
+# with the guest registers in the CPU state (runtime/sing_enh.c).
+#
+# ULocalPlayer::CalcSceneView, after FOVAngle / DefaultFOV: [ebp-0x34] holds the field of view (degrees) that the
+# projection matrices of the view use next (0xa9f85c, 0xa9f95b, 0xa9fa0b).
+a9f698 sing_enh_fov_hook
+# URvUIGFxMovie::Translate (0xf20600), before the reply goes into the response array: [ebp-0x60] holds the reply
+# (FString), [ebp+0xc] the FString* of the request.
+f207b8 sing_enh_translate_hook
