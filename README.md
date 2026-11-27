@@ -33,27 +33,27 @@ The installer checks the SHA-256 values of the game files. It stops if a file is
 
 ## Install
 
-1. Download this repository. Use **Code > Download ZIP** or the source archive of the latest release, or use `git clone`.
-2. Open **Terminal**.
-3. Type `cd` and a space. Drag the repository folder into the Terminal window. Push Return.
-4. Start the installer:
+1. Download `Singularity-Mac-ARM64.zip` from the [latest release](https://github.com/Alyx-ML/Alyx-ML-Singularity-MacOS-Metal/releases/latest) and unzip it.
+2. Move **Singularity** to your Applications folder and open it.
+3. The first time, macOS says it can't check the app. Open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, then open Singularity again.
+4. Choose your Singularity game folder (the GOG release: the folder with `Binaries` and `RvGame`).
+5. Wait while Singularity is made for this Mac from your copy. This takes a few minutes and happens only once. If the Xcode Command Line Tools are missing, macOS asks to install them: install them, then open Singularity again.
+6. The launcher window opens. Click **Play**.
 
-   ```bash
-   bash install.sh
-   ```
+After the first time, opening Singularity goes straight to the launcher window.
 
-5. When the installer asks for the game folder, drag the game folder into the Terminal window. Then push Return.
-6. Wait until the installer shows `Done`. The translation and the build take some minutes.
-7. Open **Singularity** in the Applications folder. The launcher window opens.
-8. Click **Play**.
+The download contains no game files and no game code. Everything is made on your Mac from your own copy.
 
-You can also give the game folder directly:
+### Install from Terminal
+
+You can also run the installer yourself. Download this repository (**Code → Download ZIP**, or `git clone`), then in Terminal:
 
 ```bash
+cd /path/to/the/repository
 bash install.sh "/path/to/Singularity"
 ```
 
-To install the app in a different folder, use `--dest`:
+This puts Singularity in your Applications folder. Use `--dest` for a different folder:
 
 ```bash
 bash install.sh --dest ~/Applications "/path/to/Singularity"
@@ -179,9 +179,9 @@ The app writes no log files. The installer does not change saved games or settin
 | `runtime/` | The Windows runtime for macOS (Win32, Direct3D 9 to Metal, XAudio2 to Core Audio, input), the launcher window and the enhancements. |
 | `tools/` | The translator (x86 to C) and the tool that adds the Enhancements page to the Video options menu of the game, and the Enhancements item to the main menu and the pause menu. |
 | `hooks.txt` | The calls from the translated code into the runtime (for example, the field of view). |
-| `NOTES.md` | The record of the work and the verification. |
+| `release/` | The app of the GitHub release: it asks for your game folder, runs `install.sh` with it, then opens the launcher window. It has no game code (`make release`). |
 
-The build output (`build/`) contains the translated game code. Do not share it or the built app.
+The build output (`build/`) contains the translated game code. Do not share it or the app that `make app` builds. Only `build/release` (`make release`) is safe to share.
 
 ## Credits
 

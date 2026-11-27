@@ -120,3 +120,21 @@ clean:
 	rm -rf $(OBJ) build/libgame.a build/Singularity build/Singularity.app build/AppIcon.png
 
 .PHONY: all gen genobj app clean
+
+# The app of a GitHub release (release/first_run.m): no game code and no game files, only the source code of this
+# repository (git ls-files) in Contents/Resources/Source. On the first start it asks for the game folder of the player
+# and runs install.sh with it, which makes the game app on that Mac. Build it from a clean checkout.
+RELEASE := build/release
+RELEASE_APP := $(RELEASE)/Singularity.app
+RELEASE_ZIP := $(RELEASE)/Singularity-Mac-ARM64.zip
+release: release/first_run.m release/Info.plist
+	rm -rf $(RELEASE)
+	mkdir -p $(RELEASE_APP)/Contents/MacOS $(RELEASE_APP)/Contents/Resources/Source
+	$(CC) $(ARCH) -O2 -std=gnu11 -Wall -Wextra -fobjc-arc -o $(RELEASE_APP)/Contents/MacOS/Singularity release/first_run.m -framework Cocoa
+	cp release/Info.plist $(RELEASE_APP)/Contents/Info.plist
+	git ls-files -z | xargs -0 -I{} rsync -R "{}" $(RELEASE_APP)/Contents/Resources/Source/
+	plutil -lint $(RELEASE_APP)/Contents/Info.plist
+	codesign --force --sign - $(RELEASE_APP)
+	cd $(RELEASE) && ditto -c -k --keepParent Singularity.app Singularity-Mac-ARM64.zip
+
+.PHONY: release
