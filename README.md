@@ -28,8 +28,11 @@ The installer checks the SHA-256 values of the game files. It stops if a file is
 
 ### How to get the game folder on a Mac
 
-- Copy the installed game folder from a Windows computer with the GOG release installed.
-- Or extract the GOG offline installer (`setup_singularity_*.exe`) with `innoextract` (`brew install innoextract`).
+Install the GOG release of Singularity with CrossOver, as you would any Windows game. Then point Singularity at the installed game folder.
+
+The game folder is inside the CrossOver bottle, usually `drive_c/GOG Games/Singularity`. In CrossOver, select the bottle and use **Open C: Drive** to find it. In the folder window of Singularity, press **Command-Shift-G** to go to a folder by its path.
+
+You can also copy the installed game folder from a Windows PC.
 
 ## Install
 
