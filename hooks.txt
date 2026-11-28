@@ -8,3 +8,6 @@ a9f698 sing_enh_fov_hook
 # URvUIGFxMovie::Translate (0xf20600), before the reply goes into the response array: [ebp-0x60] holds the reply
 # (FString), [ebp+0xc] the FString* of the request.
 f207b8 sing_enh_translate_hook
+# The display name of a gamepad key (0xf17090), after Localize("Keyboard", "ButtonN", "RvGame"): [esp+8] holds the
+# key (TCHAR *), [ebp-0x20] the result (FString, "Pad N").
+f17177 sing_enh_pad_name_hook

@@ -353,3 +353,42 @@ void sing_enh_fov_hook(CPU *c) {
     if (nf > 170.0) nf = 170.0;
     wrf(a, (float)nf);
 }
+
+/* ---- controller button names ---- */
+int xinput_pad_style(void);   /* xinput.m */
+
+/* The names of the game's gamepad keys Button0-Button15, in the order of the game's map from the XboxTypeS keys
+ * (0xf34c63: A, B, X, Y, LeftShoulder, RightShoulder, LeftTrigger, RightTrigger, LeftThumbstick, RightThumbstick,
+ * DPad_Up, DPad_Down, DPad_Left, DPad_Right, Start, Back). xinput.m reads each button of the controller by its
+ * position in the Xbox layout. Rows: Xbox, DualSense, DualShock 4 (xinput_pad_style). */
+static const char *const pad_names[3][16] = {
+    {"A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS",
+     "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right", "Menu", "View"},
+    {"Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "L3", "R3",
+     "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right", "Options", "Create"},
+    {"Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "L3", "R3",
+     "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right", "Options", "Share"},
+};
+
+/* sing_enh_pad_name_hook runs at 0xf17177 (hooks.txt), in the function that gives the display name of a gamepad
+ * key (0xf17090), after its call Localize("Keyboard", "ButtonN", "RvGame") (0x4ae4c0). The arguments of the call are
+ * still on the stack: [esp+8] is the key (TCHAR *). The result is the FString at [ebp-0x20]. The game's text is
+ * "Pad N" (N = 1-16) for each language. The hook replaces it with the name of the button on the connected
+ * controller. */
+void sing_enh_pad_name_hook(CPU *c) {
+    uint32_t key = rd32(c->esp + 8);
+    if (!key) return;
+    char k[12];
+    uint32_t i;
+    for (i = 0; i < sizeof k; i++) {
+        uint16_t ch = rd16(key + 2 * i);
+        if (ch > 0x7e) return;
+        k[i] = (char)ch;
+        if (!ch) break;
+    }
+    if (i == sizeof k || strncmp(k, "Button", 6) != 0) return;
+    char *end;
+    long n = strtol(k + 6, &end, 10);
+    if (end == k + 6 || *end || n < 0 || n > 15) return;
+    set_fstring(c, c->ebp - 0x20, pad_names[xinput_pad_style()][n]);
+}

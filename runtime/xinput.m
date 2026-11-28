@@ -259,6 +259,23 @@ static uint32_t get_keystroke(CPU *c) {
     return any ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
 }
 
+/* The button names of the controller in the first connected slot: 1 DualSense, 2 DualShock 4, 0 all other
+ * controllers (Xbox names) and no controller. sing_enh.c uses it for the button names of the game's prompts. */
+int xinput_pad_style(void) {
+    pthread_once(&once, init);
+    pthread_mutex_lock(&pmu);
+    int r = 0;
+    for (uint32_t i = 0; i < XUSER_MAX_COUNT; i++) {
+        GCController *gc = pads[i].gc;
+        if (!gc) continue;
+        NSString *cat = gc.productCategory;
+        r = [cat isEqualToString:GCProductCategoryDualSense] ? 1 : [cat isEqualToString:GCProductCategoryDualShock4] ? 2 : 0;
+        break;
+    }
+    pthread_mutex_unlock(&pmu);
+    return r;
+}
+
 STDCALL_AS(xinput1_3, _2, "#2", 2) { return get_state(c); }
 STDCALL_AS(xinput1_3, _3, "#3", 2) { return set_state(c); }
 STDCALL_AS(xinput1_3, _4, "#4", 3) { return get_caps(c); }
