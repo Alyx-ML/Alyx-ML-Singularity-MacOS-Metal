@@ -148,7 +148,8 @@ uint32_t win_send(CPU *c, uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp) {
 static uint32_t pack(int32_t lo, int32_t hi) { return (uint32_t)(uint16_t)lo | (uint32_t)(uint16_t)hi << 16; }
 
 /* ---------------- message queues ---------------- */
-typedef struct { uint32_t hwnd, msg, wp, lp, time; int32_t x, y; } QMsg;
+/* key 1: a key message of a key from AppKit (deliver_key); key_lr: its left or right virtual key (0: none) */
+typedef struct { uint32_t hwnd, msg, wp, lp, time; int32_t x, y; uint8_t key, key_lr; } QMsg;
 typedef struct { uint16_t mac; int down, repeat, nchars; uint16_t chars[16]; uint32_t hwnd, time; } RawKey;
 typedef struct Queue { uint32_t tid; QMsg *q; int n, cap; int quit; uint32_t quit_code; RawKey *raw; int nraw, rawcap; } Queue;
 static Queue *queues[512];
@@ -168,7 +169,7 @@ static Queue *queue_for(uint32_t tid) {   /* qmu held */
     return q;
 }
 #define QUEUE_LIMIT 10000   /* Windows' default per-thread posted-message limit */
-static int post(uint32_t tid, uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp) {
+static int post_msg(uint32_t tid, uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp, uint8_t key, uint8_t key_lr) {
     int x = 0, y = 0;
     if (!rt_headless) cocoa_cursor_pos(&x, &y);
     pthread_mutex_lock(&qmu);
@@ -181,10 +182,28 @@ static int post(uint32_t tid, uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp
         if (!nq) { pthread_mutex_unlock(&qmu); rt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         q->q = nq; q->cap = nc;
     }
-    q->q[q->n++] = (QMsg){ h, msg, wp, lp, now_ms(), x, y };
+    q->q[q->n++] = (QMsg){ h, msg, wp, lp, now_ms(), x, y, key, key_lr };
     pthread_cond_broadcast(&qcv);
     pthread_mutex_unlock(&qmu);
     return 1;
+}
+static int post(uint32_t tid, uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp) { return post_msg(tid, h, msg, wp, lp, 0, 0); }
+/* GetKeyState: the keyboard as of the key messages the game has retrieved (as on Windows, where the state changes as
+ * a thread reads key messages from its queue). The game's key handler reads GetKeyState for the key of each
+ * WM_KEYDOWN and WM_KEYUP and sends a press only when it differs from the state it remembers: with the live state
+ * (keystate), the down and the up of a short press that reach the queue before the game handles the WM_KEYDOWN
+ * read as "up" and the press is lost. */
+static _Atomic uint8_t sync_state[256];   /* 0x80 down, 0x01 toggled */
+static void sync_set(uint32_t vk, int down) {
+    if (vk && vk < 256) sync_state[vk] = (uint8_t)((sync_state[vk] & 1) | (down ? 0x80 : 0));
+}
+/* a retrieved key message from deliver_key: the same changes as deliver_key made to keystate */
+static void sync_key(const QMsg *m) {
+    int down = m->msg == WM_KEYDOWN || m->msg == WM_SYSKEYDOWN;
+    uint32_t vk = m->wp & 0xFF;
+    if (vk == VK_CAPITAL && down) sync_state[VK_CAPITAL] ^= 1;
+    sync_set(vk, down);
+    if (m->key_lr) { sync_set(m->key_lr, down); sync_set(vk, (sync_state[m->key_lr ^ 1] & 0x80) || down); }
 }
 static uint32_t owner_tid(uint32_t h) { Win *w = win_get(h); return w ? w->tid : 0; }
 static int is_descendant(uint32_t h, uint32_t ancestor) {
@@ -290,7 +309,10 @@ static int peek(CPU *c, uint32_t m, uint32_t hf, uint32_t mn, uint32_t mx, int r
         if (hf == 0xFFFFFFFFu ? e->hwnd != 0 : hf && e->hwnd != hf && !is_descendant(e->hwnd, hf)) continue;
         if ((mn || mx) && (e->msg < mn || e->msg > mx)) continue;
         QMsg got = *e;
-        if (remove) { memmove(e, e + 1, sizeof(QMsg) * (size_t)(q->n - i - 1)); q->n--; }
+        if (remove) {
+            memmove(e, e + 1, sizeof(QMsg) * (size_t)(q->n - i - 1)); q->n--;
+            if (got.key) sync_key(&got);
+        }
         pthread_mutex_unlock(&qmu);
         put_msg(m, &got);
         return 1;
@@ -980,7 +1002,7 @@ static void deliver_key(uint32_t h, const RawKey *rk) {
     if (k && down && user32_hotkey(k->vk)) return;
     if (k) {
         int sys = alt || k->vk == VK_MENU || k->vk == VK_F10;
-        post(w->tid, h, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), k->vk, lp);
+        post_msg(w->tid, h, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), k->vk, lp, 1, k->lr);
     }
     for (int i = 0; i < rk->nchars; i++) {
         uint16_t ch = rk->chars[i];
@@ -991,7 +1013,9 @@ static void deliver_key(uint32_t h, const RawKey *rk) {
 }
 STDCALL(user32, GetKeyState, 1) {
     uint32_t vk = ARG(0) & 0xFF;
-    return (uint32_t)(int32_t)(int16_t)(((keystate[vk] & 0x80) ? 0xFF80 : 0) | (keystate[vk] & 1));
+    /* mouse buttons (VK_LBUTTON .. VK_XBUTTON2): the live state; keys: the state of the retrieved key messages */
+    uint8_t s = vk < 7 ? keystate[vk] : sync_state[vk];
+    return (uint32_t)(int32_t)(int16_t)(((s & 0x80) ? 0xFF80 : 0) | (s & 1));
 }
 /* GetKeyboardLayout(tid): US English */
 STDCALL(user32, GetKeyboardLayout, 1) { return 0x04090409; }

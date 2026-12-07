@@ -212,6 +212,33 @@ static void loader_lock_init(void) {
     pthread_mutex_init(&load_lock, &a);
 }
 
+/* The folder of the modules that are not in the game folder (where 1; install.sh puts the files there) */
+static pthread_once_t physx_dir_once = PTHREAD_ONCE_INIT;
+static void physx_dir_init(void) {
+    const char *px = getenv("SING_PHYSX_DIR");
+    if (px) snprintf(physx_dir, sizeof physx_dir, "%s", px);
+    else {
+        const char *home = getenv("HOME");
+        snprintf(physx_dir, sizeof physx_dir, "%s/Library/Application Support/SingularityMac/PhysX", home ? home : "");
+    }
+}
+
+bool rt_system_file(size_t i, char *path, size_t n, const char **name, const char **sha256) {
+    pthread_once(&physx_dir_once, physx_dir_init);
+    for (size_t k = 0; k < NMOD; k++) {
+        if (!all_modules[k].where) continue;
+        if (i--) continue;
+        int r = snprintf(path, n, "%s/%s", physx_dir, all_modules[k].m->name);
+        if (r < 0 || (size_t)r >= n) {
+            if (n) path[0] = 0;
+        }
+        *name = all_modules[k].m->name;
+        *sha256 = all_modules[k].m->sha256;
+        return true;
+    }
+    return false;
+}
+
 void rt_load_modules(const char *game_dir) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, loader_lock_init);
@@ -219,12 +246,7 @@ void rt_load_modules(const char *game_dir) {
     snprintf(rt_game_root, sizeof rt_game_root, "%s", game_dir);
     char *slash = strrchr(rt_game_root, '/');
     if (slash) *slash = 0;
-    const char *px = getenv("SING_PHYSX_DIR");
-    if (px) snprintf(physx_dir, sizeof physx_dir, "%s", px);
-    else {
-        const char *home = getenv("HOME");
-        snprintf(physx_dir, sizeof physx_dir, "%s/Library/Application Support/SingularityMac/PhysX", home ? home : "");
-    }
+    pthread_once(&physx_dir_once, physx_dir_init);
     /* the executable, its static imports and their DllMains; the EXE's entry runs from main */
     load_index(0, false);
 }

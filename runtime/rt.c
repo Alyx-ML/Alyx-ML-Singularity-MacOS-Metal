@@ -11,11 +11,14 @@
 #include <mach-o/dyld.h>
 #include <os/lock.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+extern char **environ;
 
 /* ================================================================ logging */
 int rt_trace_imports;
@@ -62,6 +65,26 @@ static void host_backtrace(void) {
     for (int k = 0; k < n; k++) rt_log("  #%d %s", k, sym ? sym[k] : "?");
 }
 
+/* The player sees the message of a fatal error (a run with windows; the builds of the players write no log). This
+ * process cannot show a window safely: the error can come from any thread, and the main thread can wait for that
+ * thread. Thus the program starts itself again with RT_FATAL_ARG and the message. That process shows the message in
+ * an alert window and ends (main.m). This process does not wait for it. */
+static void fatal_window(const char *msg) {
+    char exe[4096];
+    uint32_t n = sizeof exe;
+    if (_NSGetExecutablePath(exe, &n) != 0) {
+        rt_log("the error window cannot open: the path of the program is too long");
+        return;
+    }
+    char arg[] = RT_FATAL_ARG;
+    char text[2048];
+    snprintf(text, sizeof text, "%s", msg);
+    char *argv[] = {exe, arg, text, NULL};
+    pid_t pid;
+    int rc = posix_spawn(&pid, exe, NULL, NULL, argv, environ);
+    if (rc != 0) rt_log("the error window cannot open: posix_spawn error %d", rc);
+}
+
 void rt_fatal(const char *fmt, ...) {
     char buf[2048];
     va_list ap;
@@ -74,6 +97,11 @@ void rt_fatal(const char *fmt, ...) {
         rt_log("  guest eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x",
                c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
     host_backtrace();
+    /* Only one thread goes on from here; a second thread with a fatal error waits for the end of the process. */
+    static atomic_flag ending = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&ending))
+        for (;;) pause();
+    if (!rt_headless) fatal_window(buf);
     _exit(3);
 }
 
@@ -585,7 +613,15 @@ static void on_fault(int sig, siginfo_t *si, void *uc_) {
     write(2, buf, (size_t)n);
     rt_log("%.*s", n - 2, buf + 1);
     host_backtrace();
-    _exit(4);
+    if (rt_headless) _exit(4);
+    /* A run with windows: macOS ends the program and writes its crash report, so the player sees that the game
+     * stopped and can send the report. The default action is set again, then the handler returns: the instruction
+     * faults again. A signal that another process sent does not come again, thus it is raised. */
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    if (sigaction(sig, &dfl, NULL) != 0) _exit(4);
+    if (si->si_code == SI_USER && raise(sig) != 0) _exit(4);
 }
 
 void rt_install_fault_handlers(void) {

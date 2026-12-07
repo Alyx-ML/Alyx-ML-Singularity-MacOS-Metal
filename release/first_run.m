@@ -43,10 +43,16 @@ static NSString *app_dir(void) { return [data_root() stringByAppendingPathCompon
 static NSString *game_app(void) { return [app_dir() stringByAppendingPathComponent:@"Singularity.app"]; }
 static NSString *stamp_path(void) { return [app_dir() stringByAppendingPathComponent:@"release.txt"]; }
 
-/* The release that made the game app: the version of this app. */
+/* The release that made the game app: the version of this app and the commit of its source code (make release writes
+   Contents/Resources/SourceRevision.txt). A release with other source code thus makes the game app again, also when
+   its version is the same. nil: the app has no commit (it is not complete). */
 static NSString *release_id(void) {
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
-    return [NSString stringWithFormat:@"%@ (%@)", info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"]];
+    NSString *path = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"SourceRevision.txt"];
+    NSString *rev = [[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (rev.length == 0) return nil;
+    return [NSString stringWithFormat:@"%@ (%@) %@", info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"], rev];
 }
 
 static void alert(NSString *title, NSString *text) {
@@ -300,6 +306,12 @@ int main(int argc, char **argv) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         [NSApp finishLaunching];
+        if (release_id() == nil) {
+            alert(@"Singularity cannot open.",
+                  @"This app is not complete: Contents/Resources/SourceRevision.txt is missing or empty. Download the "
+                  @"release again.");
+            return 1;
+        }
         if (!game_app_ready()) {
             NSString *game = choose_game_folder();
             if (game == nil) return 0;

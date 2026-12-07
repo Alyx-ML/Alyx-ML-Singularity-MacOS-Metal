@@ -158,6 +158,23 @@ static NSString *dir_problem(const char *dir) {
                                               @"has %s.",
                                               game_files[i].path, sum, game_files[i].sha256];
     }
+    /* The NVIDIA system files that the installer put on this Mac (loader.c). They are not in the game folder. */
+    NSString *again = @"Make the game app again: delete the folder ~/Library/Application Support/SingularityMac/App, "
+                      @"then open the Singularity app that you downloaded (or run install.sh again).";
+    for (size_t i = 0;; i++) {
+        char path[1200], sum[65], err[1400];
+        const char *name, *want;
+        if (!rt_system_file(i, path, sizeof path, &name, &want)) break;
+        if (!is_file(path))
+            return [NSString stringWithFormat:@"The NVIDIA system file %s is missing (%s). The installer puts it there. %@",
+                                              name, path, again];
+        if (!sha256_file(path, sum, err, sizeof err))
+            return [NSString stringWithFormat:@"An NVIDIA system file cannot be read: %s. %@", err, again];
+        if (strcmp(sum, want) != 0)
+            return [NSString stringWithFormat:@"The NVIDIA system file %s is not the file that this build needs: it has "
+                                              @"the SHA-256 value %s, and the build needs %s. %@",
+                                              path, sum, want, again];
+    }
     return nil;
 }
 
@@ -214,6 +231,13 @@ static int find_game_dir(char *out, size_t n) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        /* The process that rt_fatal starts: show the message of the fatal error to the player, then end. This
+         * process has no game. It is marked headless, so that an error here cannot start one more process. */
+        if (argc == 3 && !strcmp(argv[1], RT_FATAL_ARG)) {
+            rt_headless = true;
+            cocoa_alert("Singularity stopped because of an error", argv[2], 1, 0, NULL);
+            return 3;
+        }
         rt_headless = getenv("SING_HEADLESS") && getenv("SING_HEADLESS")[0] == '1';
         rt_trace_imports = getenv("SING_TRACE") && getenv("SING_TRACE")[0] == '1';
         int found = find_game_dir(game, sizeof game);

@@ -11,7 +11,7 @@ This repository contains no game files and no game code. You must own the game. 
 ## Requirements
 
 - A Mac with Apple silicon (M1 or later).
-- macOS 14 or later.
+- macOS 26 or later. The renderer uses Metal 4.
 - The Xcode Command Line Tools. The installer opens the install window if they are not installed.
 - An internet connection during the install. The installer downloads the Python package `capstone` and NVIDIA system files that the game needs.
 - Approximately 3 GB of free disk space for the build.
@@ -81,13 +81,13 @@ The launcher window remembers the game folder of the last **Play**. If that fold
 
 | Setting | Values | Default |
 |---|---|---|
-| Anti-Aliasing | Off, MetalFX, MetalFX Quality, MetalFX Balanced, MetalFX Performance | MetalFX |
+| Anti-Aliasing | Off, MetalFX, MetalFX Quality, MetalFX Balanced, MetalFX Performance, MTSR, MTSR Quality, MTSR Balanced, MTSR Performance | MetalFX |
 | Sharpening | Off, Low, Medium, High | Medium |
 | Frame Generation | Off, On | Off |
 | Ambient Occlusion | Off, Low, Medium, High, Ray Traced | Medium |
-| Global Illumination | Off, Low, Medium, High | Off |
+| Global Illumination | Off, Low, Medium, High, Ray Traced | Off |
 | Reflections | Off, Low, Medium, High, Ray Traced | Off |
-| Contact Shadows | Off, On | On |
+| Contact Shadows | Off, On, Ray Traced | On |
 | Bloom | Off, Low, Medium, High | Medium |
 | Tone Mapping | Game, GT7 | GT7 |
 | Field of View | 70 to 120 degrees, in steps of 5 | 90 (the value of the game) |
@@ -98,6 +98,8 @@ The launcher window remembers the game folder of the last **Play**. If that fold
 | Frame Rate Limit | Off, 30, 40, 60, 120 frames per second | Off |
 
 HDR Output needs a display with HDR (EDR) support.
+
+The value **Ray Traced** of Global Illumination and of Contact Shadows needs a GPU with hardware ray tracing (an M3 chip or a later chip). On a Mac without such a GPU, the launcher window and the Enhancements page do not show this value.
 
 Peak Brightness **Automatic** uses all the brightness that macOS gives to the app (the EDR headroom of the display at that time). Use a value in nits if the highlights are too bright or if they clip.
 
@@ -124,13 +126,18 @@ Anti-Aliasing:
 
 - **MetalFX** renders at the size of the display and smooths the edges.
 - **MetalFX Quality**, **MetalFX Balanced** and **MetalFX Performance** render at 67 %, 59 % and 50 % of the width and height of the display. MetalFX then upscales the image to the size of the display.
+- **MTSR**, **MTSR Quality**, **MTSR Balanced** and **MTSR Performance** use the same render sizes, with the MTSR temporal upscaler instead of MetalFX. MTSR is experimental. The first frame after you select an MTSR value takes longer, because MTSR compiles its shaders then.
 - A change of the value on the Enhancements page applies at the next frame.
 
-Sharpening sharpens the MetalFX image. It has an effect only when Anti-Aliasing is not Off.
+Sharpening sharpens the MetalFX or MTSR image. It has an effect only when Anti-Aliasing is not Off.
 
 Frame Generation makes one more frame between two frames of the game. It needs macOS 26 or later and Anti-Aliasing that is not Off. Each frame of the game is shown half a frame later.
 
-Global Illumination adds light that bounces off lit surfaces onto surfaces near them. Each frame adds its result to the result of up to 15 previous frames, so the light has less noise. The light of the previous frame also lights the surfaces for the next frame, so the light bounces two times or more. When the light changes quickly, the old result is removed from the mix. Global Illumination uses only the image on the screen. Light from surfaces that are not on the screen is not added.
+Global Illumination adds light that bounces off lit surfaces onto surfaces near them. Each frame adds its result to the result of up to 15 previous frames, so the light has less noise. The light of the previous frame also lights the surfaces for the next frame, so the light bounces two times or more. When the light changes quickly, the old result is removed from the mix. With Low, Medium and High, Global Illumination uses only the image on the screen. Light from surfaces that are not on the screen is not added.
+
+Global Illumination **Ray Traced** finds the bounced light with Metal ray tracing against the geometry of the scene. The light at a hit comes from the screen if the screen shows that point. If the screen does not show it, the light comes from the cache of the ray-traced reflections. Thus a surface that is not on the screen can also give light, if the camera saw it before.
+
+Contact Shadows **Ray Traced** gives the same contact shadows as **On**. It also adds ray-traced shadows to the point lights and spot lights of the game.
 
 Reflections shows the scene on the surfaces of the scene. The game has no data about which surfaces are shiny, so all surfaces are a rough material, for example painted concrete. A surface reflects more when you look at it at a low angle. A reflection is sharp near the reflected object and becomes more blurred at a larger distance from it. Each frame mixes its reflections with the reflections of the previous frames, so the reflections have fewer steps and less flicker. Reflections uses only the image on the screen. Objects that are not on the screen are not in the reflections.
 
@@ -172,6 +179,9 @@ The app writes no log files. The installer does not change saved games or settin
 
 - **"is not the supported version":** a file in your game folder is not the GOG release. Only the GOG release is supported.
 - **"This is the Binaries folder of the game":** select the folder above `Binaries`.
+- **"The NVIDIA system file ... is missing"** or **"is not the file that this build needs":** a system file that the installer downloaded is missing or changed. Make the game app again: delete the folder `~/Library/Application Support/SingularityMac/App`, then open the Singularity app that you downloaded. If you installed from Terminal, run `install.sh` again.
+- **A window with the title "Singularity stopped because of an error":** the game cannot continue, and the window shows the cause. Start the game again. If the window opens again, include the text of the window when you report the problem.
+- **macOS shows "Singularity quit unexpectedly":** the game had a memory fault. macOS makes a crash report. Click **Report…** to see it, and include the report when you report the problem.
 - **The launcher window shows a problem with the game folder:** the game folder moved, or the selected folder is not the game folder. Click **Choose Folder…** and select the game folder (the folder that contains `Binaries` and `RvGame`).
 
 ## Repository contents
@@ -181,6 +191,8 @@ The app writes no log files. The installer does not change saved games or settin
 | `install.sh` | The installer. It checks the game, gets the build tools, translates the game code, builds the app and installs it. |
 | `runtime/` | The Windows runtime for macOS (Win32, Direct3D 9 to Metal, XAudio2 to Core Audio, input), the launcher window and the enhancements. |
 | `tools/` | The translator (x86 to C) and the tool that adds the Enhancements page to the Video options menu of the game, and the Enhancements item to the main menu and the pause menu. |
+| `third_party/mtsr/` | The MTSR temporal upscaler: its library, its header file and its compiled Metal shaders. The values **MTSR** of the Anti-Aliasing setting use it. |
+| `tests/` | The automated tests of the runtime and of the translator (`make test`). They need no game files. |
 | `hooks.txt` | The calls from the translated code into the runtime (for example, the field of view). |
 | `release/` | The app of the GitHub release: it asks for your game folder, runs `install.sh` with it, then opens the launcher window. It has no game code (`make release`). |
 

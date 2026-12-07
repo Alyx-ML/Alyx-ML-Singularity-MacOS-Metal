@@ -106,6 +106,7 @@
 #import <MetalFX/MetalFX.h>
 #include "rt32.h"
 #include "rt_enh.h"
+#import "d3d9_mtsr.h"
 #include <math.h>
 #include <string.h>
 
@@ -1181,13 +1182,17 @@ static const char enh_src[] =
     "  return min(max(d.r, max(d.g, d.b)) * 1.5, 0.9);\n"
     "}\n"
     // the foreground of the scene (drawn after a clear of the scene depth buffer, such as the weapon of the player):
-    // it moves with the camera, so its motion is 0; the pixels outside it keep the values of taa_motion
-    "fragment TO taa_fore(PV in [[stage_in]], depth2d<float, access::read> dt [[texture(0)]]) {\n"
+    // it moves with the camera, so its motion is 0; the pixels outside it keep the values of taa_motion. The game draws
+    // it with its own near plane (Singularity: 1, the scene camera 10); its depth goes into the depth space of the
+    // scene camera (a linear map of the Direct3D depth for two perspective projections, rt_enh.h), so that the
+    // upscaler sees it in front of the scene behind it. A distance nearer than the near plane of the scene gets 0.
+    "fragment TO taa_fore(PV in [[stage_in]], depth2d<float, access::read> dt [[texture(0)]],\n"
+    "                     constant float2 &k [[buffer(0)]]) {\n"
     "  float z = dt.read(uint2(in.pos.xy));\n"
     "  if (z >= 1.0) discard_fragment();\n"
-    "  TO o; o.mv = float2(0.0); o.depth = z; return o;\n"
+    "  TO o; o.mv = float2(0.0); o.depth = clamp(k.x * z + k.y, 0.0, 1.0); return o;\n"
     "}\n"
-    // the MetalFX output into the scene: at the native size into the scene target (the write mask keeps its alpha:
+    // the MetalFX or MTSR output into the scene: at the native size into the scene target (the write mask keeps its alpha:
     // Unreal Engine 3 keeps the scene depth in it, and the post-processing draw reads it for the depth of field);
     // with upscaling into a texture of the output size, whose alpha is the nearest alpha of the scene (OP.up = 1).
     // OP.sharp > 0: AMD FidelityFX contrast adaptive sharpening (CAS, the version without scaling) of the output, on
@@ -1673,13 +1678,14 @@ static struct {
     id<MTLRenderPipelineState> taa_out_rgb, taa_out_rgba; MTLPixelFormat taa_out_fmt;
     id<MTLDepthStencilState> taa_ds;
     id<MTLTexture> taa_mv, taa_depth, taa_out, taa_up, taa_pre, taa_mask;
-    id<MTLFXTemporalScaler> taa;
+    id<MTL4FXTemporalScaler> taa;
     MTLPixelFormat taa_fmt;
     NSUInteger taa_ow, taa_oh;   // the output size of the scaler
     int taa_support;   // 0: not checked; 1: MetalFX temporal scaling is available; -1: not available
     int taa_mask_ok;   // 1: the scaler takes a reactive mask (macOS 14.4 or later)
+    int mtsr_support;  // 0: not checked; 1: MTSR can run (a Metal 4 compiler); -1: not available
     int logged_taa, logged_taa_size, logged_taa_ms, logged_taa_vel, logged_taa_pre;
-    id fg;                       // MetalFX frame generation (id<MTLFXFrameInterpolator>, macOS 26 or later)
+    id<MTL4FXFrameInterpolator> fg;   // MetalFX frame generation
     id<MTLTexture> fg_out;
     int fg_support;              // 0: not checked; 1: available; -1: not available
     int logged_fg, logged_fg_os;
@@ -1787,7 +1793,7 @@ static void rtao_setup(void) {
     E.rtgi_trace = rt_kernel_of(lib, @"rtgi_trace");
 }
 // the radiance cache of ray-traced reflections (at its first use), empty
-static void rtr_cache_setup(id<MTLCommandBuffer> cb) {
+static void rtr_cache_setup(M4Cmd *cb) {
     if (E.rtr_keys) return;
     E.rtr_keys = rt_buffer_of(RTR_N * sizeof(uint32_t), "keys");
     E.rtr_acc = rt_buffer_of(RTR_N * 4 * sizeof(float), "sums");
@@ -1795,7 +1801,7 @@ static void rtr_cache_setup(id<MTLCommandBuffer> cb) {
     E.rtr_age = rt_buffer_of(RTR_N * sizeof(uint32_t), "ages");
     E.rtr_list = rt_buffer_of((RTR_N + 1u) * sizeof(uint32_t), "list");
     E.rtr_args_buf = rt_buffer_of(4 * sizeof(uint32_t), "dispatch arguments");
-    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    M4Compute *be = [cb blitCommandEncoder];
     if (!be) rt_fatal("[d3d9] Metal did not create the reflection cache encoder");
     id<MTLBuffer> all[6] = {E.rtr_keys, E.rtr_acc, E.rtr_val, E.rtr_age, E.rtr_list, E.rtr_args_buf};
     for (int i = 0; i < 6; i++) [be fillBuffer:all[i] range:NSMakeRange(0, all[i].length) value:0];
@@ -1873,14 +1879,14 @@ static int dispatch_list(const float lp[4], int w, int h, float light_out[4], Ss
 // SING_VERBOSE=1: every 600th frame with the passes, the mean of the ambient occlusion visibility and of the contact
 // shadow (1 = no change) and the part of the pixels that the pass darkens by more than 10 % and 30 %; the
 // reflections; the global illumination history (the mean number of frames in it and the mean added light)
-static void stats(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> ao, id<MTLTexture> sh, id<MTLTexture> rf,
+static void stats(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> ao, id<MTLTexture> sh, id<MTLTexture> rf,
                   id<MTLTexture> gt, id<MTLTexture> dt, float da, float db) {
     static unsigned calls;
     if (calls++ % 600u != 0u) return;
     id<MTLTexture> t[2] = {ao, sh};
     id<MTLBuffer> b[2] = {nil, nil};
     NSUInteger bpp[2] = {2, 1};
-    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    M4Compute *be = [cb blitCommandEncoder];
     if (!be) { rt_log("[d3d9] enhancement statistics: Metal did not create a blit encoder"); return; }
     for (int i = 0; i < 2; i++) {
         if (!t[i]) continue;
@@ -1923,7 +1929,7 @@ static void stats(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> ao,
     [be endEncoding];
     unsigned n = calls;
     id<MTLBuffer> b0 = b[0], b1 = b[1];
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+    [cb addCompletedHandler:^(M4Cmd *c) {
         (void)c;
         if (bd) {
             const float *z = bd.contents; NSUInteger cnt = bd.length / 4, far = 0; float mn = 1.0f; double vz = 0.0; NSUInteger nv = 0;
@@ -1973,13 +1979,13 @@ static void stats(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> ao,
     }];
 }
 
-static id<MTLComputeCommandEncoder> compute_encoder(id<MTLCommandBuffer> cb, MTLDispatchType type) {
-    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDispatchType:type];
+static M4Compute *compute_encoder(M4Cmd *cb, MTLDispatchType type) {
+    M4Compute *ce = [cb computeCommandEncoderWithDispatchType:type];
     if (!ce) rt_fatal("[d3d9] Metal did not create an enhancement compute encoder");
     return ce;
 }
 
-int d3d9_enh_scene(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, id<MTLTexture> depth,
+int d3d9_enh_scene(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, id<MTLTexture> depth,
                    const EnhScene *s, int ao, int contact, int gi, int ssr) {
     if (ao < 0) ao = 0;
     // ao 4: ray traced, with the radius and the power of quality 3
@@ -2051,7 +2057,7 @@ int d3d9_enh_scene(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> co
         // k.ao 1: ray-traced ambient occlusion (with the denoise of the composite); 2: CORTAO
         CC k = {1.2f, (uint32_t)(rtao ? 1 : ao ? 2 : 0), (uint32_t)(contact != 0), CONTACT_STRENGTH, (uint32_t)(gi != 0), (uint32_t)(ssr != 0), (uint32_t)mat, 0};
         AOC c; memset(&c, 0, sizeof c);
-        id<MTLComputeCommandEncoder> ce;
+        M4Compute *ce;
         if (contact) {
             // a serial encoder: the dispatches write parts of one texture, in order
             tex_of(&E.shadow, w, h, MTLPixelFormatR8Unorm, 1);
@@ -2303,7 +2309,7 @@ int d3d9_enh_scene(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> co
             if (gi || ssr) {
                 // the mips of the half-size scene (a blit)
                 [ce endEncoding];
-                id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                M4Compute *be = [cb blitCommandEncoder];
                 if (!be) rt_fatal("[d3d9] Metal did not create the global illumination mip encoder");
                 [be generateMipmapsForTexture:E.gi_col];
                 [be endEncoding];
@@ -2565,11 +2571,11 @@ int d3d9_enh_scene(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> co
             if (ssr) { E.ssr_hist_frame = s->frame; E.ssr_cur ^= 1; }
             if (rtao) { E.rtao_hist_frame = s->frame; E.rtao_cur ^= 1; }
         }
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         rp.colorAttachments[0].texture = color;
         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        M4Render *re = [cb renderCommandEncoderWithDescriptor:rp];
         if (!re) rt_fatal("[d3d9] Metal did not create the enhancement composite encoder");
         [re setRenderPipelineState:apply_pso(color.pixelFormat)];
         // every texture argument is bound; the feature flags in k select the ones the shader reads
@@ -2619,13 +2625,13 @@ static id<MTLRenderPipelineState> bloom_pso(NSString *fs, MTLPixelFormat fmt, in
     return p;
 }
 // one full-screen pass from src into dst; load: dst keeps its content (additive passes and the composite)
-static void bloom_pass(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pso, id<MTLTexture> src, id<MTLTexture> dst,
+static void bloom_pass(M4Cmd *cb, id<MTLRenderPipelineState> pso, id<MTLTexture> src, id<MTLTexture> dst,
                        const BP *p, int load) {
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = load ? MTLLoadActionLoad : MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    M4Render *re = [cb renderCommandEncoderWithDescriptor:rp];
     if (!re) rt_fatal("[d3d9] Metal did not create a bloom encoder");
     re.label = @"Dual Kawase bloom";
     [re setRenderPipelineState:pso];
@@ -2634,7 +2640,7 @@ static void bloom_pass(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pso, 
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [re endEncoding];
 }
-int d3d9_enh_bloom(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, int level, int lin) {
+int d3d9_enh_bloom(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, int level, int lin) {
     if (level <= 0) return 0;
     if (level > 3) level = 3;
     NSUInteger w = color.width, h = color.height;
@@ -2711,15 +2717,25 @@ static float halton(uint32_t i, uint32_t b) {
     while (i) { f /= (float)b; r += f * (float)(i % b); i /= b; }
     return r;
 }
-void d3d9_enh_taa_jitter(uint32_t frame, uint32_t phases, float *jx, float *jy) {
+void d3d9_enh_taa_jitter(uint32_t frame, uint32_t phases, uint32_t render_w, uint32_t display_w, float *jx, float *jy) {
+    // MTSR: its own sequence (its range is smaller at the native size)
+    if (rt_enh && RT_ENH_TAA_OF(rt_enh->aa) == RT_ENH_TAA_MTSR) { d3d9_mtsr_jitter(frame, render_w, display_w, jx, jy); return; }
     if (!phases) rt_fatal("[d3d9] d3d9_enh_taa_jitter: 0 phases");
     uint32_t i = frame % phases + 1;
     *jx = halton(i, 2) - 0.5f;
     *jy = halton(i, 3) - 0.5f;
 }
 int d3d9_enh_taa_available(id<MTLDevice> dev) {
+    if (rt_enh && rt_enh->aa >= RT_ENH_AA_MTSR) {   // MTSR (d3d9_mtsr.mm): Metal 4 compute passes, no MetalFX
+        if (!E.mtsr_support) {
+            E.mtsr_support = m4_compiler(dev) ? 1 : -1;
+            if (E.mtsr_support < 0) rt_log("[d3d9] temporal anti-aliasing: no Metal 4 compiler for MTSR; the scene has no anti-aliasing");
+        }
+        E.taa_mask_ok = 1;   // the reactive mask of MTSR needs no MetalFX
+        return E.mtsr_support > 0;
+    }
     if (!E.taa_support) {
-        E.taa_support = [MTLFXTemporalScalerDescriptor supportsDevice:dev] ? 1 : -1;
+        E.taa_support = [MTLFXTemporalScalerDescriptor supportsMetal4FX:dev] && m4_compiler(dev) ? 1 : -1;
         if (E.taa_support < 0)
             rt_log("[d3d9] temporal anti-aliasing: the GPU does not support MetalFX temporal scaling; the scene has no anti-aliasing");
         if (@available(macOS 14.4, *)) E.taa_mask_ok = 1;
@@ -2767,13 +2783,13 @@ static void taa_setup(id<MTLDevice> dev) {
 // one full-screen draw of pso into target (store), with up to two fragment textures and fragment bytes. load 1: the
 // pass keeps the old content of target (the shader discards pixels, or the write mask keeps channels). load 0: the
 // shader writes all channels of all pixels, so the pass does not read the old content.
-static void taa_draw(id<MTLCommandBuffer> cb, NSString *label, id<MTLRenderPipelineState> pso, id<MTLTexture> target,
+static void taa_draw(M4Cmd *cb, NSString *label, id<MTLRenderPipelineState> pso, id<MTLTexture> target,
                      id<MTLTexture> t0, id<MTLTexture> t1, const void *bytes, NSUInteger len, int load) {
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
     rp.colorAttachments[0].texture = target;
     rp.colorAttachments[0].loadAction = load ? MTLLoadActionLoad : MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    M4Render *re = [cb renderCommandEncoderWithDescriptor:rp];
     if (!re) rt_fatal("[d3d9] Metal did not create the %s encoder", label.UTF8String);
     re.label = label;
     [re setRenderPipelineState:pso];
@@ -2783,7 +2799,7 @@ static void taa_draw(id<MTLCommandBuffer> cb, NSString *label, id<MTLRenderPipel
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [re endEncoding];
 }
-int d3d9_enh_taa_motion(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> depth, const float *r, int fore,
+int d3d9_enh_taa_motion(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> depth, const float *r, int fore,
                         float hx, float hy) {
     if (!d3d9_enh_taa_available(dev)) return 0;
     if (depth.sampleCount > 1) {
@@ -2800,14 +2816,14 @@ int d3d9_enh_taa_motion(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTextur
             taa_tex(&E.taa_mv, w, h, MTLPixelFormatRG16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
             taa_tex(&E.taa_depth, w, h, MTLPixelFormatDepth32Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         }
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         rp.colorAttachments[0].texture = E.taa_mv;
         rp.colorAttachments[0].loadAction = fore ? MTLLoadActionLoad : MTLLoadActionDontCare;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.depthAttachment.texture = E.taa_depth;
         rp.depthAttachment.loadAction = fore ? MTLLoadActionLoad : MTLLoadActionDontCare;
         rp.depthAttachment.storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        M4Render *re = [cb renderCommandEncoderWithDescriptor:rp];
         if (!re) rt_fatal("[d3d9] Metal did not create a temporal anti-aliasing encoder");
         re.label = fore ? @"TAA foreground" : @"TAA motion vectors";
         [re setRenderPipelineState:fore ? E.taa_fore : E.taa_motion];
@@ -2822,13 +2838,17 @@ int d3d9_enh_taa_motion(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTextur
                 p.motion = 1;
             }
             [re setFragmentBytes:&p length:sizeof p atIndex:0];
+        } else {
+            float fp[2] = {hx, hy};   // taa_fore: the depth of the scene camera = hx x the foreground depth + hy
+            [re setFragmentBytes:fp length:sizeof fp atIndex:0];
         }
         [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [re endEncoding];
     }
     return 1;
 }
-int d3d9_enh_taa_velocity(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> vel, float scale_x, float scale_y) {
+id<MTLTexture> d3d9_enh_taa_motion_target(void) { return E.taa_mv; }
+int d3d9_enh_taa_velocity(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> vel, float scale_x, float scale_y) {
     if (!d3d9_enh_taa_available(dev) || !E.taa_mv) return 0;
     if (vel.width != E.taa_mv.width || vel.height != E.taa_mv.height || vel.sampleCount > 1 || !(scale_x != 0.0f) || !(scale_y != 0.0f) ||
         !isfinite(scale_x) || !isfinite(scale_y)) {
@@ -2846,7 +2866,7 @@ int d3d9_enh_taa_velocity(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLText
     }
     return 1;
 }
-int d3d9_enh_obj_motion(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> vel, float scale_x, float scale_y, uint32_t frame) {
+int d3d9_enh_obj_motion(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> vel, float scale_x, float scale_y, uint32_t frame) {
     (void)dev;
     // only when a history of this frame exists (d3d9_enh_scene ran its passes) and the camera motion is in taa_mv
     if (!E.obj_motion || !E.mip[1] || !E.taa_mv || !frame) return 0;
@@ -2859,7 +2879,7 @@ int d3d9_enh_obj_motion(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTextur
         // the velocity of the game in pixels of vel (as taa_vel), then in history pixels
         float k[4] = {-(float)vel.width / (2.0f * scale_x), (float)vel.height / (2.0f * scale_y),
                       (float)hw / (float)vel.width, (float)hh / (float)vel.height};
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        M4Compute *ce = [cb computeCommandEncoder];
         if (!ce) rt_fatal("[d3d9] Metal did not create the object motion encoder");
         ce.label = @"object motion for the histories";
         [ce setComputePipelineState:E.obj_motion];
@@ -2874,7 +2894,7 @@ int d3d9_enh_obj_motion(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTextur
     return 1;
 }
 int d3d9_enh_taa_reactive_available(id<MTLDevice> dev) { return d3d9_enh_taa_available(dev) && E.taa_mask_ok; }
-int d3d9_enh_taa_reactive_pre(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> scene) {
+int d3d9_enh_taa_reactive_pre(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> scene) {
     if (!d3d9_enh_taa_available(dev) || !E.taa_mask_ok) return 0;
     if (scene.sampleCount > 1 || scene.textureType != MTLTextureType2D) {
         if (!E.logged_taa_pre) rt_log("[d3d9] temporal anti-aliasing: the scene target is multisampled or not 2D; effects have no reactive mask");
@@ -2884,7 +2904,7 @@ int d3d9_enh_taa_reactive_pre(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTL
     @autoreleasepool {
         taa_setup(dev);
         taa_tex(&E.taa_pre, scene.width, scene.height, scene.pixelFormat, MTLTextureUsageShaderRead);
-        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        M4Compute *be = [cb blitCommandEncoder];
         if (!be) rt_fatal("[d3d9] Metal did not create the reactive mask copy encoder");
         be.label = @"TAA scene before effects";
         [be copyFromTexture:scene sourceSlice:0 sourceLevel:0 toTexture:E.taa_pre destinationSlice:0 destinationLevel:0 sliceCount:1 levelCount:1];
@@ -2893,19 +2913,19 @@ int d3d9_enh_taa_reactive_pre(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTL
     return 1;
 }
 // a reactive mask of 0 (a frame without effects, or without the snapshot of the scene before the effects)
-static void taa_mask_clear(id<MTLCommandBuffer> cb, NSUInteger w, NSUInteger h) {
+static void taa_mask_clear(M4Cmd *cb, NSUInteger w, NSUInteger h) {
     taa_tex(&E.taa_mask, w, h, MTLPixelFormatR8Unorm, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
     rp.colorAttachments[0].texture = E.taa_mask;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    M4Render *re = [cb renderCommandEncoderWithDescriptor:rp];
     if (!re) rt_fatal("[d3d9] Metal did not create the reactive mask encoder");
     re.label = @"TAA reactive mask (no effects)";
     [re endEncoding];
 }
-int d3d9_enh_taa_reactive(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> scene) {
+int d3d9_enh_taa_reactive(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> scene) {
     if (!d3d9_enh_taa_available(dev) || !E.taa_mask_ok) return 0;
     if (!E.taa_pre || E.taa_pre.width != scene.width || E.taa_pre.height != scene.height) return 0;
     @autoreleasepool {
@@ -2915,8 +2935,9 @@ int d3d9_enh_taa_reactive(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLText
     }
     return 1;
 }
-int d3d9_enh_taa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, NSUInteger ow, NSUInteger oh, float jx, float jy,
-                 int reset, int phases, float sharp, int mask, id<MTLTexture> __strong *out) {
+int d3d9_enh_taa(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, NSUInteger ow, NSUInteger oh, float jx, float jy,
+                 int reset, int phases, float sharp, int mask, int engine, float zn, float zf,
+                 id<MTLTexture> __strong *out) {
     *out = nil;
     if (!d3d9_enh_taa_available(dev)) return 0;
     NSUInteger w = color.width, h = color.height;
@@ -2933,72 +2954,90 @@ int d3d9_enh_taa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> colo
     int use_mask = mask && E.taa_mask_ok && E.taa_mask && E.taa_mask.width == w && E.taa_mask.height == h;
     @autoreleasepool {
         taa_setup(dev);
-        if (!E.taa || E.taa.inputWidth != w || E.taa.inputHeight != h || E.taa_ow != ow || E.taa_oh != oh || E.taa_fmt != color.pixelFormat) {
-            E.taa = nil;
-            MTLFXTemporalScalerDescriptor *sd = [MTLFXTemporalScalerDescriptor new];
-            sd.colorTextureFormat = color.pixelFormat;
-            sd.outputTextureFormat = color.pixelFormat;
-            sd.depthTextureFormat = MTLPixelFormatDepth32Float;
-            sd.motionTextureFormat = MTLPixelFormatRG16Float;
-            sd.inputWidth = w; sd.inputHeight = h;
-            sd.outputWidth = ow; sd.outputHeight = oh;
-            sd.autoExposureEnabled = YES;   // the scene is linear HDR (values far above 1.0 at lights)
+        id<MTLTexture> res;   // the accumulated color: the format of color, the output size
+        if (engine == RT_ENH_TAA_MTSR) {
+            E.taa = nil;          // the MetalFX scaler of an earlier aa mode (the command buffers keep it while the GPU uses it)
+            // MTSR takes a reactive mask in every frame when it has one: no effects give 0 (as MetalFX)
+            if (E.taa_mask_ok && !use_mask) taa_mask_clear(cb, w, h);
+            res = d3d9_mtsr_run(dev, cb, color, E.taa_depth, E.taa_mv, E.taa_mask_ok ? E.taa_mask : nil, ow, oh,
+                                zn, zf, jx, jy, sharp, reset);
+            if (!res) return 0;
+            sharp = 0.0f;   // MTSR sharpened its output: no contrast-adaptive sharpening
+        } else {
+            d3d9_mtsr_drop();     // the MTSR upscaler of an earlier aa mode
+            if (!E.taa || E.taa.inputWidth != w || E.taa.inputHeight != h || E.taa_ow != ow || E.taa_oh != oh || E.taa_fmt != color.pixelFormat) {
+                E.taa = nil;
+                MTLFXTemporalScalerDescriptor *sd = [MTLFXTemporalScalerDescriptor new];
+                sd.colorTextureFormat = color.pixelFormat;
+                sd.outputTextureFormat = color.pixelFormat;
+                sd.depthTextureFormat = MTLPixelFormatDepth32Float;
+                sd.motionTextureFormat = MTLPixelFormatRG16Float;
+                sd.inputWidth = w; sd.inputHeight = h;
+                sd.outputWidth = ow; sd.outputHeight = oh;
+                sd.autoExposureEnabled = YES;   // the scene is linear HDR (values far above 1.0 at lights)
+                if (E.taa_mask_ok) {
+                    if (@available(macOS 14.4, *)) {
+                        sd.reactiveMaskTextureEnabled = YES;
+                        sd.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+                    }
+                }
+                id<MTL4FXTemporalScaler> s = [sd newTemporalScalerWithDevice:dev compiler:m4_compiler(dev)];
+                if (!s) {
+                    rt_log("[d3d9] temporal anti-aliasing: MetalFX did not create a temporal scaler for %lux%lu -> %lux%lu (format %lu); "
+                           "the scene has no anti-aliasing", (unsigned long)w, (unsigned long)h, (unsigned long)ow, (unsigned long)oh,
+                           (unsigned long)color.pixelFormat);
+                    E.taa_support = -1;
+                    return 0;
+                }
+                if (!(color.usage & MTLTextureUsageRenderTarget) || (color.usage & s.colorTextureUsage) != s.colorTextureUsage ||
+                    (E.taa_mv.usage & s.motionTextureUsage) != s.motionTextureUsage || (E.taa_depth.usage & s.depthTextureUsage) != s.depthTextureUsage) {
+                    rt_log("[d3d9] temporal anti-aliasing: MetalFX needs texture usages (color 0x%lx, motion 0x%lx, depth 0x%lx) that the "
+                           "scene textures do not have (0x%lx, 0x%lx, 0x%lx), or the scene is not a render target; the scene has no anti-aliasing",
+                           (unsigned long)s.colorTextureUsage, (unsigned long)s.motionTextureUsage, (unsigned long)s.depthTextureUsage,
+                           (unsigned long)color.usage, (unsigned long)E.taa_mv.usage, (unsigned long)E.taa_depth.usage);
+                    E.taa_support = -1;
+                    return 0;
+                }
+                taa_tex(&E.taa_out, ow, oh, color.pixelFormat, s.outputTextureUsage | MTLTextureUsageShaderRead);
+                E.taa = s;
+                E.taa_fmt = color.pixelFormat;
+                E.taa_ow = ow; E.taa_oh = oh;
+                reset = 1;
+                rt_log("[d3d9] MetalFX temporal %s %lux%lu -> %lux%lu (auto exposure%s), %d jitter phases",
+                       up ? "upscaling" : "anti-aliasing", (unsigned long)w, (unsigned long)h, (unsigned long)ow, (unsigned long)oh,
+                       E.taa_mask_ok ? ", reactive mask" : "", phases);
+                if (rt_verbose && !E.logged_taa)
+                    for (int i = 0; i < phases; i++) {
+                        float x, y; d3d9_enh_taa_jitter((uint32_t)i, (uint32_t)phases, (uint32_t)w, (uint32_t)ow, &x, &y);
+                        rt_log("[d3d9]   jitter phase %d: %+.4f, %+.4f pixels", i, x, y);
+                    }
+                E.logged_taa = 1;
+            }
+            if (E.taa_mask_ok && !use_mask) taa_mask_clear(cb, w, h);   // the scaler has a reactive mask input: no effects give 0
+            id<MTL4FXTemporalScaler> s = E.taa;
+            s.colorTexture = color;
+            s.depthTexture = E.taa_depth;
+            s.motionTexture = E.taa_mv;
+            s.outputTexture = E.taa_out;
             if (E.taa_mask_ok) {
-                if (@available(macOS 14.4, *)) {
-                    sd.reactiveMaskTextureEnabled = YES;
-                    sd.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
-                }
+                if (@available(macOS 14.4, *)) s.reactiveMaskTexture = E.taa_mask;
             }
-            id<MTLFXTemporalScaler> s = [sd newTemporalScalerWithDevice:dev];
-            if (!s) {
-                rt_log("[d3d9] temporal anti-aliasing: MetalFX did not create a temporal scaler for %lux%lu -> %lux%lu (format %lu); "
-                       "the scene has no anti-aliasing", (unsigned long)w, (unsigned long)h, (unsigned long)ow, (unsigned long)oh,
-                       (unsigned long)color.pixelFormat);
-                E.taa_support = -1;
-                return 0;
-            }
-            if (!(color.usage & MTLTextureUsageRenderTarget) || (color.usage & s.colorTextureUsage) != s.colorTextureUsage ||
-                (E.taa_mv.usage & s.motionTextureUsage) != s.motionTextureUsage || (E.taa_depth.usage & s.depthTextureUsage) != s.depthTextureUsage) {
-                rt_log("[d3d9] temporal anti-aliasing: MetalFX needs texture usages (color 0x%lx, motion 0x%lx, depth 0x%lx) that the "
-                       "scene textures do not have (0x%lx, 0x%lx, 0x%lx), or the scene is not a render target; the scene has no anti-aliasing",
-                       (unsigned long)s.colorTextureUsage, (unsigned long)s.motionTextureUsage, (unsigned long)s.depthTextureUsage,
-                       (unsigned long)color.usage, (unsigned long)E.taa_mv.usage, (unsigned long)E.taa_depth.usage);
-                E.taa_support = -1;
-                return 0;
-            }
-            taa_tex(&E.taa_out, ow, oh, color.pixelFormat, s.outputTextureUsage | MTLTextureUsageShaderRead);
-            E.taa = s;
-            E.taa_fmt = color.pixelFormat;
-            E.taa_ow = ow; E.taa_oh = oh;
-            reset = 1;
-            rt_log("[d3d9] MetalFX temporal %s %lux%lu -> %lux%lu (auto exposure%s), %d jitter phases",
-                   up ? "upscaling" : "anti-aliasing", (unsigned long)w, (unsigned long)h, (unsigned long)ow, (unsigned long)oh,
-                   E.taa_mask_ok ? ", reactive mask" : "", phases);
-            if (rt_verbose && !E.logged_taa)
-                for (int i = 0; i < phases; i++) {
-                    float x, y; d3d9_enh_taa_jitter((uint32_t)i, (uint32_t)phases, &x, &y);
-                    rt_log("[d3d9]   jitter phase %d: %+.4f, %+.4f pixels", i, x, y);
-                }
-            E.logged_taa = 1;
+            s.jitterOffsetX = jx;
+            s.jitterOffsetY = jy;
+            s.motionVectorScaleX = 1.0f;
+            s.motionVectorScaleY = 1.0f;
+            s.inputContentWidth = w;
+            s.inputContentHeight = h;
+            s.depthReversed = NO;
+            s.reset = reset ? YES : NO;
+            // Metal 4 (mtl4.h): the command buffer keeps the textures; MetalFX waits for the fence of the encoders before it
+            // and the scaler (a new scaler can replace it while the GPU runs this frame)
+            [cb keep:s]; [cb keep:color]; [cb keep:E.taa_depth]; [cb keep:E.taa_mv]; [cb keep:E.taa_out];
+            if (E.taa_mask_ok && E.taa_mask) [cb keep:E.taa_mask];
+            s.fence = cb.fence;
+            [s encodeToCommandBuffer:[cb external]];
+            res = E.taa_out;
         }
-        if (E.taa_mask_ok && !use_mask) taa_mask_clear(cb, w, h);   // the scaler has a reactive mask input: no effects give 0
-        id<MTLFXTemporalScaler> s = E.taa;
-        s.colorTexture = color;
-        s.depthTexture = E.taa_depth;
-        s.motionTexture = E.taa_mv;
-        s.outputTexture = E.taa_out;
-        if (E.taa_mask_ok) {
-            if (@available(macOS 14.4, *)) s.reactiveMaskTexture = E.taa_mask;
-        }
-        s.jitterOffsetX = jx;
-        s.jitterOffsetY = jy;
-        s.motionVectorScaleX = 1.0f;
-        s.motionVectorScaleY = 1.0f;
-        s.inputContentWidth = w;
-        s.inputContentHeight = h;
-        s.depthReversed = NO;
-        s.reset = reset ? YES : NO;
-        [s encodeToCommandBuffer:cb];
         // the output (sharpened) into the scene target, or into a texture of the output size (upscaling)
         if (!E.taa_out_rgb || E.taa_out_fmt != color.pixelFormat) {
             E.taa_out_rgb = taa_pso2(@"taa_out", color.pixelFormat, MTLPixelFormatInvalid,
@@ -3010,22 +3049,22 @@ int d3d9_enh_taa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> colo
         if (up) {
             taa_tex(&E.taa_up, ow, oh, color.pixelFormat,
                     MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-            taa_draw(cb, @"TAA output (upscaled)", E.taa_out_rgba, E.taa_up, E.taa_out, color, &p, sizeof p, 0);
+            taa_draw(cb, @"TAA output (upscaled)", E.taa_out_rgba, E.taa_up, res, color, &p, sizeof p, 0);
             *out = E.taa_up;
         } else {
-            taa_draw(cb, @"TAA output", E.taa_out_rgb, color, E.taa_out, color, &p, sizeof p, 1);
+            taa_draw(cb, @"TAA output", E.taa_out_rgb, color, res, color, &p, sizeof p, 1);
             *out = color;
         }
     }
     return 1;
 }
 // ---- frame generation (MetalFX) ----
-int d3d9_enh_fg(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, id<MTLTexture> prev, id<MTLTexture> ui,
+int d3d9_enh_fg(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, id<MTLTexture> prev, id<MTLTexture> ui,
                 const EnhFG *p, id<MTLTexture> __strong *out) {
     *out = nil;
     if (@available(macOS 26.0, *)) {
         if (!E.fg_support) {
-            E.fg_support = [MTLFXFrameInterpolatorDescriptor supportsDevice:dev] ? 1 : -1;
+            E.fg_support = [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:dev] && m4_compiler(dev) ? 1 : -1;
             if (E.fg_support < 0) rt_log("[d3d9] frame generation: the GPU does not support MetalFX frame interpolation; no frames are generated");
         }
         if (E.fg_support < 0 || !E.taa_mv || !E.taa_depth) return 0;
@@ -3040,7 +3079,7 @@ int d3d9_enh_fg(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color
             return 0;
         }
         @autoreleasepool {
-            id<MTLFXFrameInterpolator> fi = E.fg;
+            id<MTL4FXFrameInterpolator> fi = E.fg;
             if (!fi || fi.inputWidth != iw || fi.inputHeight != ih || fi.outputWidth != ow || fi.outputHeight != oh ||
                 fi.colorTextureFormat != color.pixelFormat) {
                 E.fg = nil; fi = nil;
@@ -3052,7 +3091,7 @@ int d3d9_enh_fg(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color
                 fd.motionTextureFormat = MTLPixelFormatRG16Float;
                 fd.inputWidth = iw; fd.inputHeight = ih;
                 fd.outputWidth = ow; fd.outputHeight = oh;
-                fi = [fd newFrameInterpolatorWithDevice:dev];
+                fi = [fd newFrameInterpolatorWithDevice:dev compiler:m4_compiler(dev)];
                 if (!fi) {
                     rt_log("[d3d9] frame generation: MetalFX did not create a frame interpolator for %lux%lu -> %lux%lu (format %lu); "
                            "no frames are generated", (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh,
@@ -3105,7 +3144,10 @@ int d3d9_enh_fg(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color
             }
             fi.shouldResetHistory = p->reset ? YES : NO;
             fi.outputTexture = E.fg_out;
-            [fi encodeToCommandBuffer:cb];
+            // Metal 4 (mtl4.h): the command buffer keeps the textures; MetalFX waits for the fence of the encoders before it
+            [cb keep:fi]; [cb keep:color]; [cb keep:prev]; [cb keep:ui]; [cb keep:E.taa_depth]; [cb keep:E.taa_mv]; [cb keep:E.fg_out];
+            fi.fence = cb.fence;
+            [fi encodeToCommandBuffer:[cb external]];
             *out = E.fg_out;
         }
         return 1;

@@ -16,13 +16,17 @@ GEN     := build/gen
 OVERRIDE := build/Override
 OBJ     := build/obj
 CC      := clang
-ARCH    := -arch arm64 -mmacosx-version-min=14.0
+ARCH    := -arch arm64 -mmacosx-version-min=26.0
 
 GEN_CFLAGS := $(ARCH) -O2 -std=gnu11 -ffp-contract=off -fno-math-errno -Iruntime -Wall \
               -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
 RT_CFLAGS  := $(ARCH) -O2 -g -std=gnu11 -ffp-contract=off -Iruntime -Wall -Wextra -Wno-unused-parameter \
               -Wno-sign-compare -Wno-missing-field-initializers
 RT_OBJCFLAGS := $(RT_CFLAGS) -fobjc-arc
+# MTSR (third_party/mtsr): C++23 and Objective-C++ (d3d9_mtsr.mm)
+CXX     := clang++
+RT_CXXFLAGS := $(ARCH) -O2 -g -std=c++23 -Iruntime -Wall -Wextra \
+               -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
 
 TRANSLATED := binkw32.dll,vorbisfile.dll,vorbis.dll,ogg.dll,physxextensions.dll,physxloader.dll,physxcore.dll,physxcooking.dll,nxcooking.dll,physxdevice.dll
 
@@ -31,7 +35,9 @@ GEN_OBJ := $(patsubst $(GEN)/%.c,$(OBJ)/gen/%.o,$(GEN_SRC))
 
 RT_C    := $(wildcard runtime/*.c)
 RT_M    := $(wildcard runtime/*.m)
-RT_OBJ  := $(patsubst runtime/%.c,$(OBJ)/rt/%.o,$(RT_C)) $(patsubst runtime/%.m,$(OBJ)/rt/%.o,$(RT_M))
+RT_MM   := $(wildcard runtime/*.mm)
+RT_OBJ  := $(patsubst runtime/%.c,$(OBJ)/rt/%.o,$(RT_C)) $(patsubst runtime/%.m,$(OBJ)/rt/%.o,$(RT_M)) \
+           $(patsubst runtime/%.mm,$(OBJ)/rt/%.o,$(RT_MM))
 METAL   := $(wildcard runtime/*.metal)
 
 FRAMEWORKS := -framework Cocoa -framework Metal -framework MetalFX -framework QuartzCore -framework CoreAudio \
@@ -71,13 +77,23 @@ $(OBJ)/rt/%.o: runtime/%.m runtime/*.h
 	@mkdir -p $(dir $@)
 	$(CC) $(RT_OBJCFLAGS) -c $< -o $@
 
+$(OBJ)/rt/%.o: runtime/%.mm runtime/*.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(RT_CXXFLAGS) -fobjc-arc -c $< -o $@
+
+# MTSR (third_party/mtsr): libMTSR.a holds its code; the app has its shaders in Contents/Resources/MTSR.metallib
+MTSR_LIB := third_party/mtsr/libMTSR.a
+MTSR_METALLIB := third_party/mtsr/MTSR.metallib
+$(OBJ)/rt/d3d9_mtsr.o: third_party/mtsr/MTSR.h
+$(OBJ)/rt/d3d9_mtsr.o: RT_CXXFLAGS += -Ithird_party/mtsr
+
 build/libgame.a: $(GEN_OBJ)
 	@rm -f $@
 	@echo "archive $(words $(GEN_OBJ)) translated objects"
 	@libtool -static -o $@ $(GEN_OBJ) 2>/dev/null
 
-build/Singularity: build/libgame.a $(RT_OBJ)
-	$(CC) $(ARCH) -o $@ $(RT_OBJ) -Wl,-all_load build/libgame.a $(FRAMEWORKS) -lc++
+build/Singularity: build/libgame.a $(RT_OBJ) $(MTSR_LIB)
+	$(CC) $(ARCH) -o $@ $(RT_OBJ) $(MTSR_LIB) -Wl,-all_load build/libgame.a $(FRAMEWORKS) -lc++
 
 gen:
 	"$(PYTHON)" tools/translate.py "$(GAME)"/Binaries/Singularity.exe Singularity.exe $(GEN)/singularity --translated-dlls $(TRANSLATED) --hooks hooks.txt
@@ -98,18 +114,24 @@ genobj: $(GEN_OBJ)
 # The app bundle for this Mac. It contains the game's code and art: do not distribute it.
 # The art comes from the game folder (GAME): the icon of the GOG release is the app icon (AppIcon.icns), and the
 # splash image of the game is the logo of the launcher window (Splash.bmp, launcher.m).
+# A development build (LOGGING=1) also gets the Info.plist key MetalCaptureEnabled, so that the Metal debugger and
+# gpucapture can record its frames. The builds of the players do not have the key.
 APP := build/Singularity.app
 GAME_ICON := $(GAME)/goggame-1207659239.ico
 GAME_SPLASH := $(GAME)/RvGame/Splash/PC/Splash.bmp
-app: build/Singularity runtime/Info.plist $(OVERRIDE)/RvGame/CookedPC/UI_SinglePlayer_SF.xxx
+app: build/Singularity runtime/Info.plist $(OVERRIDE)/RvGame/CookedPC/UI_SinglePlayer_SF.xxx $(MTSR_METALLIB)
 	@test -f "$(GAME_ICON)" || { echo "The game folder has no $(GAME_ICON) (the icon of the GOG release)."; exit 1; }
 	@test -f "$(GAME_SPLASH)" || { echo "The game folder has no $(GAME_SPLASH) (the splash image of the game)."; exit 1; }
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS
 	cp build/Singularity $(APP)/Contents/MacOS/Singularity
 	cp runtime/Info.plist $(APP)/Contents/Info.plist
+ifeq ($(LOGGING),1)
+	plutil -insert MetalCaptureEnabled -bool true $(APP)/Contents/Info.plist
+endif
 	mkdir -p $(APP)/Contents/Resources
 	cp -R $(OVERRIDE) $(APP)/Contents/Resources/Override
+	cp $(MTSR_METALLIB) $(APP)/Contents/Resources/MTSR.metallib
 	sips -s format png "$(GAME_ICON)" --out build/AppIcon.png >/dev/null
 	sips -s format icns build/AppIcon.png --out $(APP)/Contents/Resources/AppIcon.icns >/dev/null
 	cp "$(GAME_SPLASH)" $(APP)/Contents/Resources/Splash.bmp
@@ -117,22 +139,52 @@ app: build/Singularity runtime/Info.plist $(OVERRIDE)/RvGame/CookedPC/UI_SingleP
 	codesign --force --sign - $(APP)
 
 clean:
-	rm -rf $(OBJ) build/libgame.a build/Singularity build/Singularity.app build/AppIcon.png
+	rm -rf $(OBJ) build/libgame.a build/Singularity build/Singularity.app build/AppIcon.png build/rt_tests
 
 .PHONY: all gen genobj app clean
 
+# Automated tests (make test): tests/rt_tests.c tests the runtime, and tests/xlat_cases.py makes its test cases of
+# the x86 translator. The tests need no game files and no translated game code. The test program links the runtime
+# without main.m, and with a copy of rt.c that writes no log. PYTHON must have the package capstone.
+TEST_OBJ := $(filter-out $(OBJ)/rt/main.o $(OBJ)/rt/rt.o,$(RT_OBJ)) $(OBJ)/test/rt.o $(OBJ)/test/rt_tests.o \
+            $(OBJ)/test/xlat_cases.o
+$(OBJ)/test/rt.o: runtime/rt.c runtime/*.h
+	@mkdir -p $(dir $@)
+	$(CC) $(RT_CFLAGS) -DSING_LOGGING=0 -c $< -o $@
+$(OBJ)/test/rt_tests.o: tests/rt_tests.c tests/xlat_cases.h runtime/*.h
+	@mkdir -p $(dir $@)
+	$(CC) $(RT_CFLAGS) -Itests -c $< -o $@
+$(OBJ)/test/xlat_cases.c: tests/xlat_cases.py tools/xlat.py
+	@mkdir -p $(dir $@)
+	"$(PYTHON)" tests/xlat_cases.py $@
+$(OBJ)/test/xlat_cases.o: $(OBJ)/test/xlat_cases.c tests/xlat_cases.h runtime/cpu.h
+	$(CC) $(GEN_CFLAGS) -Itests -c $< -o $@
+build/rt_tests: $(TEST_OBJ) $(MTSR_LIB)
+	$(CC) $(ARCH) -o $@ $(TEST_OBJ) $(MTSR_LIB) $(FRAMEWORKS) -lc++
+test: build/rt_tests
+	build/rt_tests
+
+.PHONY: test
+
 # The app of a GitHub release (release/first_run.m): no game code and no game files, only the source code of this
 # repository (git ls-files) in Contents/Resources/Source. On the first start it asks for the game folder of the player
-# and runs install.sh with it, which makes the game app on that Mac. Build it from a clean checkout.
+# and runs install.sh with it, which makes the game app on that Mac. The target stops when the checkout has changes or
+# files that are not in git, because the release holds only committed files. It also stops when the copied source code
+# cannot start a build. Contents/Resources/SourceRevision.txt holds the commit of the source code: first_run.m makes the
+# game app again when the commit of a new release is different.
 RELEASE := build/release
 RELEASE_APP := $(RELEASE)/Singularity.app
 RELEASE_ZIP := $(RELEASE)/Singularity-Mac-ARM64.zip
 release: release/first_run.m release/Info.plist
+	@test -z "$$(git status --porcelain)" || { echo "The release needs a clean checkout. Commit or remove these files first:"; git status --short; exit 1; }
 	rm -rf $(RELEASE)
 	mkdir -p $(RELEASE_APP)/Contents/MacOS $(RELEASE_APP)/Contents/Resources/Source
 	$(CC) $(ARCH) -O2 -std=gnu11 -Wall -Wextra -fobjc-arc -o $(RELEASE_APP)/Contents/MacOS/Singularity release/first_run.m -framework Cocoa
 	cp release/Info.plist $(RELEASE_APP)/Contents/Info.plist
 	git ls-files -z | xargs -0 -I{} rsync -R "{}" $(RELEASE_APP)/Contents/Resources/Source/
+	git rev-parse HEAD > $(RELEASE_APP)/Contents/Resources/SourceRevision.txt
+	@$(MAKE) -n -C $(RELEASE_APP)/Contents/Resources/Source build/Singularity >/dev/null || { echo "The source code of the release cannot start a build (the message before this one gives the cause). A file that the build needs is not in git."; exit 1; }
+	@test -f $(RELEASE_APP)/Contents/Resources/Source/$(MTSR_METALLIB) || { echo "The source code of the release has no $(MTSR_METALLIB). The file is not in git."; exit 1; }
 	plutil -lint $(RELEASE_APP)/Contents/Info.plist
 	codesign --force --sign - $(RELEASE_APP)
 	cd $(RELEASE) && ditto -c -k --keepParent Singularity.app Singularity-Mac-ARM64.zip

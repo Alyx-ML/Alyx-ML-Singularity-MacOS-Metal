@@ -4,7 +4,6 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -163,12 +162,22 @@ static void obj_acquire(Obj *o, uint32_t tid) {
     }
 }
 
-static void deadline(struct timespec *ts, uint32_t ms) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    uint64_t ns = (uint64_t)tv.tv_usec * 1000 + (uint64_t)ms * 1000000ull;
-    ts->tv_sec = tv.tv_sec + (time_t)(ns / 1000000000ull);
-    ts->tv_nsec = (long)(ns % 1000000000ull);
+/* The time in nanoseconds on a clock that does not change when the clock of the Mac is set. The timed waits use it:
+ * a change of the wall clock must not make a wait longer or shorter. */
+static uint64_t mono_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+
+/* The object of a handle with one more reference, or NULL. The caller gives the reference back with obj_release.
+ * The reference is taken with the handle table locked, so a CloseHandle on another thread cannot free the object
+ * first. */
+static Obj *h_get_ref(uint32_t h) {
+    if (h < 0x100 || (h - 0x100) % 4) return NULL;
+    uint32_t k = (h - 0x100) / 4;
+    if (k >= MAX_HANDLES) return NULL;
+    pthread_mutex_lock(&hlock);
+    Obj *o = htab[k];
+    if (o) h_ref(o);
+    pthread_mutex_unlock(&hlock);
+    return o;
 }
 
 #define WAIT_OBJECT_0 0u
@@ -176,6 +185,8 @@ static void deadline(struct timespec *ts, uint32_t ms) {
 #define WAIT_FAILED 0xFFFFFFFFu
 #define INFINITE 0xFFFFFFFFu
 
+/* Each object has a reference of this function during the wait: the game can close a handle on another thread
+ * while this thread waits for its object. */
 uint32_t wait_objects(uint32_t n, const uint32_t *handles, bool all, uint32_t timeout_ms) {
     if (n == 0 || n > 64) { rt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
     Obj *objs[64];
@@ -183,11 +194,16 @@ uint32_t wait_objects(uint32_t n, const uint32_t *handles, bool all, uint32_t ti
     for (uint32_t k = 0; k < n; k++) {
         uint32_t h = handles[k];
         if (h == PSEUDO_THREAD || h == PSEUDO_PROCESS) { objs[k] = NULL; continue; }
-        objs[k] = h_get(h, 0);
-        if (!objs[k]) { rt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+        objs[k] = h_get_ref(h);
+        if (!objs[k]) {
+            for (uint32_t j = 0; j < k; j++) if (objs[j]) obj_release(objs[j]);
+            rt_set_last_error(ERROR_INVALID_HANDLE);
+            return WAIT_FAILED;
+        }
     }
-    struct timespec ts;
-    if (timeout_ms != INFINITE) deadline(&ts, timeout_ms);
+    uint64_t end = timeout_ms != INFINITE ? mono_ns() + (uint64_t)timeout_ms * 1000000ull : 0;
+    uint32_t result = WAIT_TIMEOUT;
+    bool expired = false;   /* the timeout is over: the loop checks the objects one last time */
     pthread_mutex_lock(&wait_lock);
     for (;;) {
         if (all) {
@@ -196,28 +212,29 @@ uint32_t wait_objects(uint32_t n, const uint32_t *handles, bool all, uint32_t ti
                 if (objs[k] && !obj_ready(objs[k], self->tid)) { ok = false; break; }
             if (ok) {
                 for (uint32_t k = 0; k < n; k++) if (objs[k]) obj_acquire(objs[k], self->tid);
-                pthread_mutex_unlock(&wait_lock);
-                return WAIT_OBJECT_0;
+                result = WAIT_OBJECT_0;
+                break;
             }
         } else {
-            for (uint32_t k = 0; k < n; k++)
-                if (objs[k] && obj_ready(objs[k], self->tid)) {
-                    obj_acquire(objs[k], self->tid);
-                    pthread_mutex_unlock(&wait_lock);
-                    return WAIT_OBJECT_0 + k;
-                }
+            uint32_t k = 0;
+            while (k < n && !(objs[k] && obj_ready(objs[k], self->tid))) k++;
+            if (k < n) {
+                obj_acquire(objs[k], self->tid);
+                result = WAIT_OBJECT_0 + k;
+                break;
+            }
         }
-        if (timeout_ms == 0) break;
-        if (timeout_ms == INFINITE) pthread_cond_wait(&wait_cv, &wait_lock);
-        else if (pthread_cond_timedwait(&wait_cv, &wait_lock, &ts) == ETIMEDOUT) {
-            /* one last check after the deadline */
-            bool any = false;
-            for (uint32_t k = 0; k < n; k++) if (objs[k] && obj_ready(objs[k], self->tid)) any = true;
-            if (!any || all) break;
-        }
+        if (timeout_ms == 0 || expired) break;
+        if (timeout_ms == INFINITE) { pthread_cond_wait(&wait_cv, &wait_lock); continue; }
+        uint64_t now = mono_ns();
+        if (now >= end) { expired = true; continue; }
+        uint64_t left = end - now;
+        struct timespec rel = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+        if (pthread_cond_timedwait_relative_np(&wait_cv, &wait_lock, &rel) == ETIMEDOUT) expired = true;
     }
     pthread_mutex_unlock(&wait_lock);
-    return WAIT_TIMEOUT;
+    for (uint32_t k = 0; k < n; k++) if (objs[k]) obj_release(objs[k]);
+    return result;
 }
 
 STDCALL(kernel32, WaitForSingleObject, 2) {
@@ -363,14 +380,31 @@ STDCALL(kernel32, ReleaseSemaphore, 3) {
  * index of the host lock. OwningThread and RecursionCount are kept current for code that reads them. */
 typedef struct HostCS {
     pthread_mutex_t m;
+    /* protected by cs_alloc_lock: */
+    uint32_t owner;       /* the guest address of the critical section that got this lock */
+    uint32_t next_free;   /* a free lock: the index of the next free lock, 0 = the last */
+    bool is_free;         /* the lock is in the list of free locks */
 } HostCS;
 #define CS_CHUNK 4096
 static HostCS *cs_chunks[1024];
 static uint32_t cs_count;
+static uint32_t cs_free;      /* the first free lock (DeleteCriticalSection gave it back), 0 = none */
 static pthread_mutex_t cs_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static uint32_t cs_alloc(void) {
+/* A host lock for the critical section at the guest address cs: a free lock (its mutex is initialized and not
+ * locked), else a new one. */
+static uint32_t cs_alloc(uint32_t cs) {
     pthread_mutex_lock(&cs_alloc_lock);
+    if (cs_free) {
+        uint32_t f = cs_free;
+        HostCS *h = &cs_chunks[f / CS_CHUNK][f % CS_CHUNK];
+        cs_free = h->next_free;
+        h->next_free = 0;
+        h->is_free = false;
+        h->owner = cs;
+        pthread_mutex_unlock(&cs_alloc_lock);
+        return f;
+    }
     uint32_t k = ++cs_count;
     if (k / CS_CHUNK >= 1024) rt_fatal("too many critical sections");
     if (!cs_chunks[k / CS_CHUNK]) {
@@ -382,8 +416,36 @@ static uint32_t cs_alloc(void) {
     pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&cs_chunks[k / CS_CHUNK][k % CS_CHUNK].m, &a);
     pthread_mutexattr_destroy(&a);
+    cs_chunks[k / CS_CHUNK][k % CS_CHUNK].owner = cs;
     pthread_mutex_unlock(&cs_alloc_lock);
     return k;
+}
+
+/* DeleteCriticalSection: the host lock of the critical section at cs goes to the list of free locks, and the guest
+ * index becomes 0 (a later use of the deleted critical section gets a new lock in cs_get). Without this, each
+ * critical section that the game makes keeps one host lock until the program ends, and the program stops when the
+ * table is full. The lock is given back only when it is safe:
+ *   - the lock belongs to this address (a copy of the structure at another address does not give it back);
+ *   - no thread holds it (a lock that is held is retired with the program, as before). */
+static void cs_delete(uint32_t cs) {
+    pthread_mutex_lock(&cs_alloc_lock);
+    uint32_t k = __atomic_load_n((uint32_t *)G(cs + 16), __ATOMIC_ACQUIRE);
+    if (k && k <= cs_count) {
+        HostCS *h = &cs_chunks[k / CS_CHUNK][k % CS_CHUNK];
+        if (h->owner == cs && !h->is_free && pthread_mutex_trylock(&h->m) == 0) {
+            /* the mutex is recursive: a RecursionCount above 0 tells that this thread held it before the trylock */
+            bool held = rd32(cs + 8) != 0;
+            pthread_mutex_unlock(&h->m);
+            if (!held) {
+                __atomic_store_n((uint32_t *)G(cs + 16), 0, __ATOMIC_RELEASE);
+                h->owner = 0;
+                h->is_free = true;
+                h->next_free = cs_free;
+                cs_free = k;
+            }
+        }
+    }
+    pthread_mutex_unlock(&cs_alloc_lock);
 }
 
 static HostCS *cs_get(uint32_t cs) {
@@ -394,7 +456,7 @@ static HostCS *cs_get(uint32_t cs) {
         pthread_mutex_lock(&m);
         k = rd32(cs + 16);
         if (!k || k > cs_count) {
-            k = cs_alloc();
+            k = cs_alloc(cs);
             __atomic_store_n((uint32_t *)G(cs + 16), k, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&m);
@@ -407,14 +469,14 @@ static void cs_init(uint32_t cs, uint32_t spin) {
     wr32(cs + 4, 0xFFFFFFFFu);   /* LockCount: -1 = free */
     wr32(cs + 8, 0);             /* RecursionCount */
     wr32(cs + 12, 0);            /* OwningThread */
-    wr32(cs + 16, cs_alloc());   /* LockSemaphore: host lock index */
+    wr32(cs + 16, cs_alloc(cs));   /* LockSemaphore: host lock index */
     wr32(cs + 20, spin);         /* SpinCount */
 }
 
 STDCALL(kernel32, InitializeCriticalSection, 1) { cs_init(ARG(0), 0); return 0; }
 STDCALL(kernel32, InitializeCriticalSectionAndSpinCount, 2) { cs_init(ARG(0), ARG(1)); return 1; }
 STDCALL(kernel32, SetCriticalSectionSpinCount, 2) { uint32_t o = rd32(ARG(0) + 20); wr32(ARG(0) + 20, ARG(1)); return o; }
-STDCALL(kernel32, DeleteCriticalSection, 1) { return 0; }   /* the host lock index is retired with the program */
+STDCALL(kernel32, DeleteCriticalSection, 1) { cs_delete(ARG(0)); return 0; }
 STDCALL(kernel32, EnterCriticalSection, 1) {
     uint32_t cs = ARG(0);
     HostCS *h = cs_get(cs);

@@ -127,6 +127,7 @@ static void color4(uint32_t argb, float *o) {
 
 // ---------------- objects ----------------
 typedef struct Device Device;
+#define CS_MAX 32   // the objects per frame that cam_shift compares (Device.cs_cur)
 typedef struct Obj Obj;
 typedef struct PrivData { uint8_t guid[16]; uint32_t flags, size; uint8_t *data; uint32_t unk; struct PrivData *next; } PrivData;
 struct Obj {
@@ -391,6 +392,18 @@ typedef struct Decl {
 @end
 @implementation D3D9Fn
 @end
+// a pipeline state that Metal creates in the background (pso_get with wait 0); Device.pso_cache holds it until pso_get
+// finds it complete and replaces it with the pipeline state (or NSNull)
+@interface D3D9PSOPend : NSObject {
+@public
+    dispatch_semaphore_t done;     // signaled when Metal has completed the creation; publishes p and err
+    id<MTLRenderPipelineState> p;  // nil: not created (err)
+    NSString *err;
+    uint64_t vsl, psl;             // the shader list entries of the two stages (sl_add_pso when the state is created)
+}
+@end
+@implementation D3D9PSOPend
+@end
 // fn: [flat << 1 | sprite]; rtl: the entry with ray-traced light shadows (ps_entry, Shader.enh_rtl; not flat, no sprite);
 // rfl: the entry that records the material reflection (ps_entry, Shader.enh_cube; not flat, no sprite)
 typedef struct PVar { ShaderVariant key; ShaderInfo info; int ok; D3D9Fn *fn[4], *rtl, *rfl; } PVar;
@@ -512,10 +525,10 @@ struct Device {
     Obj *d3d;
     uint32_t adapter, devtype, focus, behavior;
     id<MTLDevice> mtl;
-    id<MTLCommandQueue> queue;
-    id<MTLCommandBuffer> cmd;
-    id<MTLRenderCommandEncoder> enc;
-    id<MTLBlitCommandEncoder> blit;
+    M4Queue *queue;
+    M4Cmd *cmd;
+    M4Render *enc;
+    M4Compute *blit;
     Sync *sy;
     uint64_t serial, submitted;
     Deferred *defq; uint32_t ndef, capdef;
@@ -616,14 +629,27 @@ struct Device {
     uint32_t taa_last;             // the frame in which MetalFX ran (the next frame is drawn with the jitter)
     uint32_t taa_mv_frame;         // the frame of the motion vectors (enh_apply)
     uint32_t taa_fore_frame;       // the frame in which the scene depth buffer was cleared after the motion vectors
+    float taa_fore_p22, taa_fore_p32;   // the projection of the foreground of taa_fore_pframe (P22, P32 of its camera)
+    uint32_t taa_fore_pframe;
     uint32_t taa_cam_frame;        // the frame of taa_m
     float taa_m[16];               // the camera of taa_cam_frame (clip = position * M, row-major)
     uint32_t taa_prev_frame;       // the frame of taa_prev_m (the last frame with MetalFX and a camera)
     uint64_t stat_taa, stat_taa_reset, stat_taa_still;   // RT_VERBOSE: MetalFX frames, history resets, frames with motion 0
     float taa_prev_m[16];
+    // the camera movement of Unreal Engine 3 (cam_shift): its scene camera (taa_m) has no translation, the
+    // LocalToWorld of each object holds the world position of the object minus the camera position. The objects of
+    // the scene draws of the frames cs_frame and cs_prev_frame (0: none): rows 0 to 2 and row 3 (the translation) of
+    // their LocalToWorld (row-major, 3 values per row).
+    uint32_t cs_frame, cs_prev_frame, cs_n, cs_prev_n;
+    float cs_cur[CS_MAX][12], cs_prev[CS_MAX][12];
     uint32_t enh_prev_frame;       // the last frame of enh_apply with global illumination or reflections (0: none)
     float enh_prev_m[16];          // the camera of enh_prev_frame (clip = position * M, row-major)
     int taa_jit_up;                // the jitter phase in the uploaded vertex constants (0: no jitter)
+    // the last draw that passed prepare (gm_record): its vertex layout, input classes and registers, streams and
+    // vertex function
+    VLayout last_vl; uint8_t last_cls[16]; uint16_t last_present; uint32_t last_streams;
+    __unsafe_unretained D3D9Fn *last_vf;
+    int enh_view_draw;             // 1: enh_note_draw counted the last draw as a depth-writing draw of the scene view (sm_record)
     uint32_t enh_depth_w, enh_depth_h;   // the Direct3D size of enh_depth
     id<MTLTexture> taa_vel;        // the velocity buffer of the game in taa_vel_frame (the motion of moving objects)
     uint32_t taa_vel_frame;
@@ -734,11 +760,11 @@ static struct {
     double (*iv)[2];
     uint32_t niv, lost;
 } gpt = {.mu = PTHREAD_MUTEX_INITIALIZER};
-static uint64_t gpu_ns(id<MTLCommandBuffer> cb) {
+static uint64_t gpu_ns(M4Cmd *cb) {
     double t = cb.GPUEndTime - cb.GPUStartTime;
     return t > 0.0 && t < 10.0 ? (uint64_t)(t * 1e9) : 0;
 }
-static void gpt_interval(id<MTLCommandBuffer> cb) {
+static void gpt_interval(M4Cmd *cb) {
     double a = cb.GPUStartTime, b = cb.GPUEndTime;
     if (!(b > a) || b - a > 10.0) return;
     pthread_mutex_lock(&gpt.mu);
@@ -771,7 +797,7 @@ static void commit(Device *d) {
     uint64_t s = d->serial;
     Sync *sy = d->sy;
     int timing = gpt.on;
-    [d->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+    [d->cmd addCompletedHandler:^(M4Cmd *cb) {
         if (cb.status == MTLCommandBufferStatusError)
             rt_log("[d3d9] GPU command buffer %llu failed: %s", (unsigned long long)s, cb.error.localizedDescription.UTF8String);
         else if (timing) gpt_interval(cb);
@@ -790,7 +816,7 @@ static void gpt_commit(Device *d, _Atomic uint64_t *acc, _Atomic uint32_t *n) {
     if (d->pend.active) begin_pass_flush_clear(d);
     if (d->cmd) {
         end_encoders(d);
-        [d->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        [d->cmd addCompletedHandler:^(M4Cmd *cb) {
             if (cb.status != MTLCommandBufferStatusError) { atomic_fetch_add(acc, gpu_ns(cb)); if (n) atomic_fetch_add(n, 1u); }
         }];
     }
@@ -809,7 +835,7 @@ static void wait_serial(Device *d, uint64_t s) {
     }
     pthread_mutex_unlock(&d->sy->mu);
 }
-static id<MTLBlitCommandEncoder> get_blit(Device *d) {
+static M4Compute *get_blit(Device *d) {
     if (d->pend.active) begin_pass_flush_clear(d);
     ensure_cmd(d);
     end_pass(d);
@@ -1006,7 +1032,7 @@ static Tex *tex_new(Device *d, uint32_t w, uint32_t h, uint32_t dd, uint32_t lev
             if (rt_verbose) rt_log("[d3d9] render target %ux%u (format %u) stored with 16 bits per channel", w, h, fmt);
         }
     }
-    // MetalFX upscaling (rt_enh.h aa 2..4): the render targets and depth buffers of the back buffer size are stored at
+    // MetalFX or MTSR upscaling (rt_enh.h aa 2..4, 6..8): the render targets and depth buffers of the back buffer size are stored at
     // the render size. The back buffer keeps its size (MetalFX writes the output size; the UI draws at the output size).
     // A change of aa changes the storage of these textures at the end of the frame (up_apply).
     if (rt_enh && enh_st.on && pool == POOL_DEFAULT && (usage & (USAGE_RENDERTARGET | USAGE_DEPTHSTENCIL)) && !lockable &&
@@ -1087,9 +1113,9 @@ static id<MTLTexture> tex_view(Tex *t, int srgb) {
     return t->view;
 }
 
-static id<MTLRenderCommandEncoder> util_pass(Device *d, id<MTLTexture> tex, NSUInteger level, NSUInteger slice, int clear,
+static M4Render *util_pass(Device *d, id<MTLTexture> tex, NSUInteger level, NSUInteger slice, int clear,
                                              MTLClearColor cc);
-static void util_quad(Device *d, id<MTLRenderCommandEncoder> e, char tag, int blend, MTLPixelFormat dfmt, id<MTLTexture> src,
+static void util_quad(Device *d, M4Render *e, char tag, int blend, MTLPixelFormat dfmt, id<MTLTexture> src,
                       id<MTLSamplerState> smp, const int32_t *sr, uint32_t sw, uint32_t sh, const int32_t *dr, uint32_t dw, uint32_t dh,
                       __unsafe_unretained id<MTLBuffer> fbuf, uint32_t foff, const uint32_t *fbytes);
 // ---- storage in another format or size than the Direct3D format (rt_enh.h) ----
@@ -1132,7 +1158,7 @@ static void tex_upload(Device *d, Tex *t, uint32_t face, uint32_t level, uint32_
         [get_blit(d) copyFromBuffer:buf sourceOffset:off sourceBytesPerRow:brow sourceBytesPerImage:(NSUInteger)brow * brows
                          sourceSize:MTLSizeMake(w, h, 1) toTexture:tmp destinationSlice:0 destinationLevel:0
                   destinationOrigin:MTLOriginMake(0, 0, 0)];
-        id<MTLRenderCommandEncoder> e = util_pass(d, t->mtl, level, sl, 0, MTLClearColorMake(0, 0, 0, 0));
+        M4Render *e = util_pass(d, t->mtl, level, sl, 0, MTLClearColorMake(0, 0, 0, 0));
         int32_t sr[4] = {0, 0, (int32_t)w, (int32_t)h};
         int32_t dr[4] = {(int32_t)st_c(t, x), (int32_t)st_c(t, y), (int32_t)st_c(t, x + w), (int32_t)st_c(t, y + h)};
         util_quad(d, e, 'K', 0, t->f->mtl, tmp, d->samp_pt, sr, w, h, dr, mtl_dim(t->mtl, 0, level), mtl_dim(t->mtl, 1, level), nil, 0, NULL);
@@ -1168,12 +1194,12 @@ static void tex_resolve(Device *d, Tex *t) {
     if (d->pend.active) begin_pass_flush_clear(d);
     ensure_cmd(d);
     end_encoders(d);
-    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTL4RenderPassDescriptor *p = [MTL4RenderPassDescriptor new];
     p.colorAttachments[0].texture = t->mtl;
     p.colorAttachments[0].loadAction = MTLLoadActionLoad;
     p.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
     p.colorAttachments[0].resolveTexture = t->resolve;
-    id<MTLRenderCommandEncoder> e = [d->cmd renderCommandEncoderWithDescriptor:p];
+    M4Render *e = [d->cmd renderCommandEncoderWithDescriptor:p];
     [e endEncoding];
     t->last_use = t->last_write = d->serial;
 }
@@ -1189,7 +1215,7 @@ static void tex_read(Device *d, Tex *t, uint32_t face, uint32_t level, uint32_t 
         // a scaled copy of the storage into a temporary texture in the Direct3D format, which is read back
         if (dd != 1) rt_fatal("[d3d9] read of converted storage: %u slices", dd);
         id<MTLTexture> tmp = alt_temp(d, t, w, h);
-        id<MTLRenderCommandEncoder> e = util_pass(d, tmp, 0, 0, 0, MTLClearColorMake(0, 0, 0, 0));
+        M4Render *e = util_pass(d, tmp, 0, 0, 0, MTLClearColorMake(0, 0, 0, 0));
         int32_t sr[4] = {(int32_t)x, (int32_t)y, (int32_t)(x + w), (int32_t)(y + h)}, dr[4] = {0, 0, (int32_t)w, (int32_t)h};
         util_quad(d, e, 'K', 0, tmp.pixelFormat, level_view(src, t, face, level), d->samp_lin, sr, mip(t->w, level), mip(t->h, level),
                   dr, w, h, nil, 0, NULL);
@@ -1317,9 +1343,13 @@ static uint32_t sub_unlock(Device *d, Tex *t, uint32_t face, uint32_t level) {
 
 // ---------------- vertex and index buffers ----------------
 static void rta_forget(const VB *b);
+static void gm_forget(const VB *b);
+static void sm_forget(const Device *d, const void *o);
 static void vb_destroy(Obj *o) {
     VB *b = (VB *)o;
     rta_forget(b);
+    gm_forget(b);
+    sm_forget(o->dev, b);
     store_free(o->dev, &b->st, b->last_use);
     free(b);
 }
@@ -1380,6 +1410,7 @@ static int fvf_to_decl(uint32_t fvf, Decl *dc) {
 // ---------------- shaders ----------------
 static void shader_destroy(Obj *o) {
     Shader *s = (Shader *)o;
+    sm_forget(o->dev, s);
     free(s->tok);
     free(s->info.msl);
     if (s->var) {
@@ -1550,25 +1581,33 @@ static void tex_params(SBuf *b, uint32_t samplers, const uint8_t *stype, int cal
         else sput(b, ", %s<float> tex%d [[texture(%d)]], sampler smp%d [[sampler(%d)]]", tex_msl(stype[i] ? stype[i] : 2), i, i, i, i);
     }
 }
+// the struct VSIn of the input classes (none without inputs)
+static void vs_in_struct(SBuf *b, const uint8_t *cls, uint16_t present) {
+    if (!present) return;
+    sput(b, "struct VSIn {");
+    static const char *ty[4] = {"float4", "int4", "uint4", "float4"};
+    for (int r = 0; r < 16; r++) if (present >> r & 1) sput(b, " %s a%d [[attribute(%d)]];", ty[cls[r]], r, r);
+    sput(b, " };\n");
+}
+// the input registers v[] filled from VSIn
+static void vs_in_fetch(SBuf *b, const uint8_t *cls, uint16_t present) {
+    sput(b, "    float4 v[16];\n    for (int i = 0; i < 16; i++) v[i] = float4(0.0, 0.0, 0.0, 1.0);\n");
+    for (int r = 0; r < 16; r++) if (present >> r & 1) {
+        if (cls[r] == 0) sput(b, "    v[%d] = in.a%d;\n", r, r);
+        else if (cls[r] == 3) sput(b, "    v[%d] = float4(in.a%d.xyz, 1.0);\n", r, r);
+        else sput(b, "    v[%d] = float4(in.a%d);\n", r, r);
+    }
+}
 // vertex entry point: VSIn from the input classes, v[] filled from it, the body, the outputs
 static char *vs_entry(const ShaderInfo *si, int ff, const uint8_t *cls, uint16_t present, int points) {
     SBuf b = {0};
     sput(&b, "%s%s", d3d9_msl_prelude, si->msl);
-    if (present) {
-        sput(&b, "struct VSIn {");
-        static const char *ty[4] = {"float4", "int4", "uint4", "float4"};
-        for (int r = 0; r < 16; r++) if (present >> r & 1) sput(&b, " %s a%d [[attribute(%d)]];", ty[cls[r]], r, r);
-        sput(&b, " };\n");
-    }
+    vs_in_struct(&b, cls, present);
     sput(&b, "vertex %s vs_main(%sconstant %s &k [[buffer(0)]]", points ? "VSOutP" : "VSOut", present ? "VSIn in [[stage_in]], " : "",
          ff ? "FFVSConsts" : "VSConsts");
     tex_params(&b, si->samplers, si->sampler_type, 0);
-    sput(&b, ") {\n    float4 v[16];\n    for (int i = 0; i < 16; i++) v[i] = float4(0.0, 0.0, 0.0, 1.0);\n");
-    for (int r = 0; r < 16; r++) if (present >> r & 1) {
-        if (cls[r] == 0) sput(&b, "    v[%d] = in.a%d;\n", r, r);
-        else if (cls[r] == 3) sput(&b, "    v[%d] = float4(in.a%d.xyz, 1.0);\n", r, r);
-        else sput(&b, "    v[%d] = float4(in.a%d);\n", r, r);
-    }
+    sput(&b, ") {\n");
+    vs_in_fetch(&b, cls, present);
     sput(&b, "    VSRegs o; vs_regs_init(o);\n");
     if (ff) sput(&b, "    vs_ff(v, o, k);\n");
     else {
@@ -1582,6 +1621,41 @@ static char *vs_entry(const ShaderInfo *si, int ff, const uint8_t *cls, uint16_t
     sput(&b, "}\n");
     return sdone(&b);
 }
+// Motion vectors of the foreground (gm_replay): the vertex shader of a draw runs with the constants of this frame (k)
+// and with those of the same draw in the previous frame (kp, buffer GM_PREV_BUF). The position is the position of the
+// draw (the same jitter and half-pixel offset), moved GM_ZBIAS of the depth range towards the camera so that the depth
+// test "less or equal" against the depth of the draw passes on its own pixels. The fragment shader (gm_fs) gives the
+// offset in pixels from the position in this frame to the position in the previous frame (x right, y down), from the
+// clip positions of the two frames without the offsets.
+#define GM_PREV_BUF 17
+#define GM_ZBIAS "1e-5"
+#define GM_VARYINGS \
+    "struct GMOut { float4 position [[position]]; float4 cur [[user(gm_cur)]]; float4 prev [[user(gm_prev)]]; };\n"
+static char *gm_vs_entry(const ShaderInfo *si, const uint8_t *cls, uint16_t present) {
+    SBuf b = {0};
+    sput(&b, "%s%s", d3d9_msl_prelude, si->msl);
+    vs_in_struct(&b, cls, present);
+    sput(&b, "%s", GM_VARYINGS);
+    sput(&b, "vertex GMOut vs_main(%sconstant VSConsts &k [[buffer(0)]], constant VSConsts &kp [[buffer(%d)]]) {\n",
+         present ? "VSIn in [[stage_in]], " : "", GM_PREV_BUF);
+    vs_in_fetch(&b, cls, present);
+    sput(&b, "    float4 w[16];\n    for (int i = 0; i < 16; i++) w[i] = v[i];\n");
+    sput(&b, "    VSRegs o; vs_regs_init(o);\n    vs_%08x(v, o, k);\n", si->hash);
+    sput(&b, "    VSRegs q; vs_regs_init(q);\n    vs_%08x(w, q, kp);\n", si->hash);
+    sput(&b, "    VSOut r = vs_out_from(o, k.pos_fixup);\n"
+             "    GMOut m; m.position = r.position; m.position.z -= " GM_ZBIAS " * r.position.w;\n"
+             "    m.cur = o.position; m.prev = q.position;\n    return m;\n}\n");
+    return sdone(&b);
+}
+// half: half the viewport size in pixels. A clip position with w <= 0 (behind the camera) has no screen position: its
+// pixel gets the motion 0.
+static const char gm_fs_src[] =
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    GM_VARYINGS
+    "fragment float4 gm_fs(GMOut in [[stage_in]], constant float2 &hs [[buffer(0)]]) {\n"
+    "    if (!(in.cur.w > 0.0) || !(in.prev.w > 0.0)) return float4(0.0);\n"
+    "    float2 c = in.cur.xy / in.cur.w, p = in.prev.xy / in.prev.w;\n"
+    "    return float4((p - c) * float2(hs.x, -hs.y), 0.0, 0.0);\n}\n";
 // fragment entry point: flat colors, point sprite coordinates, fog and alpha test around the body
 // Ray-traced light shadows (rt_enh.h contact 2) in the light pass of a point or spot light (Shader.enh_rtl). The pass
 // adds the light of one light to the scene; RtlConsts (buffer 2) has the light, the camera and the inverse of the
@@ -2281,7 +2355,7 @@ static void post_rv_msl(ShaderInfo *si) {
 // results are in the Metal shader cache for the compilations of the game)
 static MTLCompileOptions *fn_options(void) {
     MTLCompileOptions *o = [MTLCompileOptions new];
-    if (@available(macOS 15.0, *)) o.mathMode = MTLMathModeSafe; else o.fastMathEnabled = NO;
+    o.mathMode = MTLMathModeSafe;
     return o;
 }
 // The compilation runs in the background (Metal compiles on its own threads). The function is ready after
@@ -2791,8 +2865,13 @@ static uint32_t pso_hash(const PSOKey *k) {
     for (size_t i = 0; i < sizeof *k; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
     return (uint32_t)(h ^ (h >> 32));
 }
-static id<MTLRenderPipelineState> pso_get(Device *d, const PSOKey *k, D3D9Fn *vf, D3D9Fn *pf) {
-    // the same key as the last lookup (memcpy and memcmp: the keys are zeroed with memset, padding included)
+// wait 1: the pipeline state is created now (or pso_get waits for its creation in the background). wait 0: a pipeline
+// state that is not ready is created in the background (Metal compiles it on its own threads), and pso_get returns nil
+// with *pending 1; a later call finds it in Device.pso_cache
+static id<MTLRenderPipelineState> pso_get(Device *d, const PSOKey *k, D3D9Fn *vf, D3D9Fn *pf, int wait, int *pending) {
+    *pending = 0;
+    // the same key as the last lookup (memcpy and memcmp: the keys are zeroed with memset, padding included); the
+    // memos hold only complete entries
     if (d->memo_pso && !memcmp(&d->memo_pk, k, sizeof *k)) return d->memo_pso == (id)[NSNull null] ? nil : d->memo_pso;
     // an earlier key with the same hash
     uint32_t mh = pso_hash(k) & (PSO_MEMO - 1);
@@ -2802,8 +2881,38 @@ static id<MTLRenderPipelineState> pso_get(Device *d, const PSOKey *k, D3D9Fn *vf
     }
     NSData *key = [NSData dataWithBytes:k length:sizeof *k];
     id p = d->pso_cache[key];
+    if ([p isKindOfClass:[D3D9PSOPend class]]) {
+        D3D9PSOPend *q = p;
+        if (dispatch_semaphore_wait(q->done, DISPATCH_TIME_NOW) != 0) {
+            if (!wait) { *pending = 1; return nil; }
+            uint64_t t0 = now_ns();
+            dispatch_semaphore_wait(q->done, DISPATCH_TIME_FOREVER);
+            uint64_t dt = now_ns() - t0;
+            d->stat_pso_ns += dt; if (dt > d->stat_pso_max) d->stat_pso_max = dt;
+            d->fr_pso++; d->fr_pso_ns += dt;
+        }
+        if (!q->p) rt_log("[d3d9] pipeline state not created: %s", q->err.UTF8String);
+        else if (q->vsl && q->psl) sl_add_pso(k, q->vsl, q->psl);
+        p = q->p ? (id)q->p : (id)[NSNull null];
+        d->pso_cache[key] = p;   // replaces the entry (the count of the cache does not change)
+    }
     if (p) { memcpy(&d->memo_pk, k, sizeof *k); d->memo_pso = p; memcpy(&d->memo_pks[mh], k, sizeof *k); d->memo_psos[mh] = p; return p == (id)[NSNull null] ? nil : p; }
     MTLRenderPipelineDescriptor *pd = pso_desc(k, vf->fn, pf->fn);
+    if (!wait) {
+        D3D9PSOPend *q = [D3D9PSOPend new];
+        q->done = dispatch_semaphore_create(0);
+        if (!q->done) rt_fatal("[d3d9] cannot create a semaphore for a pipeline state");
+        q->vsl = vf->sl_id; q->psl = pf->sl_id;
+        d->stat_pso++;
+        [d->mtl newRenderPipelineStateWithDescriptor:pd completionHandler:^(id<MTLRenderPipelineState> np, NSError *err) {
+            q->p = np;
+            if (!np) q->err = err.localizedDescription ? err.localizedDescription : @"no error description";
+            dispatch_semaphore_signal(q->done);   // publishes p and err to the render thread (pso_get)
+        }];
+        cache_put(d->pso_cache, key, q, "pipeline state");
+        *pending = 1;
+        return nil;
+    }
     NSError *err = nil;
     uint64_t t0 = now_ns();
     p = [d->mtl newRenderPipelineStateWithDescriptor:pd error:&err];
@@ -2942,6 +3051,7 @@ static id<MTLSamplerState> samp_get(Device *d, int s, Tex *t) {
     id<MTLSamplerState> st = d->samp_cache[kn];
     if (st) { d->memo_sk[s] = key; d->memo_samp[s] = st; d->memo_sks[mh] = key; d->memo_samps[mh] = st; return st; }
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.supportArgumentBuffers = YES;   // bound through argument tables (mtl4.h)
     sd.sAddressMode = addr_mode(v[SAMP_ADDRESSU]); sd.tAddressMode = addr_mode(v[SAMP_ADDRESSV]); sd.rAddressMode = addr_mode(v[SAMP_ADDRESSW]);
     sd.magFilter = (key >> 9 & 1) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     sd.minFilter = (key >> 10 & 1) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
@@ -2995,13 +3105,13 @@ static id<MTLTexture> rt_view(Tex *t, int srgb) {
     return t->mtl;
 }
 // the render encoder for the current render targets (pending full clears become load actions)
-static id<MTLRenderCommandEncoder> begin_pass(Device *d) {
+static M4Render *begin_pass(Device *d) {
     if (d->enc) return d->enc;
     uint32_t slot = UINT32_MAX;
     if (d->occl && d->occl->active) slot = vis_slot(d);
     ensure_cmd(d);
     if (d->blit) { [d->blit endEncoding]; d->blit = nil; }
-    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTL4RenderPassDescriptor *p = [MTL4RenderPassDescriptor new];
     int srgb = d->st.rs[RS_SRGBWRITEENABLE] != 0, pc = d->pend.active ? (int)d->pend.flags : 0;
     uint32_t W = 0, H = 0, ms = 1, sn = 1, sd = 1;
     int nods = 0;
@@ -3036,7 +3146,7 @@ static id<MTLRenderCommandEncoder> begin_pass(Device *d) {
             LOG_ONCE("[d3d9] MetalFX upscaling: a %ux%u render target stored at %ux%u is drawn with a depth buffer stored at "
                      "%ux%u; such render passes have no depth buffer", d->rt[0]->w, d->rt[0]->h, W, H, DW, DH);
             if (pc & 6) {
-                MTLRenderPassDescriptor *q = [MTLRenderPassDescriptor renderPassDescriptor];
+                MTL4RenderPassDescriptor *q = [MTL4RenderPassDescriptor new];
                 q.depthAttachment.texture = t->mtl;
                 q.depthAttachment.loadAction = (pc & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
                 q.depthAttachment.clearDepth = d->pend.z;
@@ -3047,7 +3157,7 @@ static id<MTLRenderCommandEncoder> begin_pass(Device *d) {
                     q.stencilAttachment.clearStencil = d->pend.stencil & 0xFF;
                     q.stencilAttachment.storeAction = MTLStoreActionStore;
                 }
-                id<MTLRenderCommandEncoder> qe = [d->cmd renderCommandEncoderWithDescriptor:q];
+                M4Render *qe = [d->cmd renderCommandEncoderWithDescriptor:q];
                 if (!qe) rt_fatal("[d3d9] Metal did not create the encoder of a depth buffer clear (%ux%u)", DW, DH);
                 qe.label = @"depth clear (MetalFX upscaling)";
                 [qe endEncoding];
@@ -3321,7 +3431,7 @@ static id<MTLDepthStencilState> clear_dss(Device *d, uint32_t flags) {
 }
 // clear a rectangle of the current targets with a quad (partial clears)
 static void clear_quad(Device *d, uint32_t flags, const float *col, float z, uint32_t stencil, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
-    id<MTLRenderCommandEncoder> e = begin_pass(d);
+    M4Render *e = begin_pass(d);
     UtilKey k; memset(&k, 0, sizeof k);
     k.tag = 'C'; k.mask = (flags & 1) ? 1 : 0; k.samples = (uint8_t)d->pass_ms;
     float cols[4][4];
@@ -3373,7 +3483,7 @@ static void pos_fixup(Device *d, float *f) {
     if (taa_jitter_phase(d)) {
         // the jitter in storage pixels (x right, y down) as a clip-space offset; the storage can be smaller (upscaling)
         float jx, jy, k = (float)d->pass_sn / (float)d->pass_sd;
-        d3d9_enh_taa_jitter(d->frame + 1, taa_phases(d->ds->tex), &jx, &jy);
+        d3d9_enh_taa_jitter(d->frame + 1, taa_phases(d->ds->tex), (uint32_t)d->ds->tex->mtl.width, d->ds->tex->w, &jx, &jy);
         if (w > 0) f[0] += 2.0f * jx / (w * k);
         if (h > 0) f[1] -= 2.0f * jy / (h * k);
     }
@@ -3548,27 +3658,29 @@ static void post_consts(Device *d, PSConsts *k);
 static void video_consts(Device *d, PSConsts *k);
 // the bindings of prepare: only a binding that differs from the binding of the current encoder goes to Metal
 // (Device.enc_vbuf ..). A new offset in the same buffer uses the offset call.
-static void bind_vbuf(Device *d, id<MTLRenderCommandEncoder> e, __unsafe_unretained id<MTLBuffer> b, NSUInteger off, NSUInteger i) {
+static void bind_vbuf(Device *d, M4Render *e, __unsafe_unretained id<MTLBuffer> b, NSUInteger off, NSUInteger i) {
     if (d->enc_vbuf[i] == b) { if (d->enc_voff[i] != off) { [e setVertexBufferOffset:off atIndex:i]; d->enc_voff[i] = off; } return; }
     [e setVertexBuffer:b offset:off atIndex:i]; d->enc_vbuf[i] = b; d->enc_voff[i] = off;
 }
-static void bind_fbuf0(Device *d, id<MTLRenderCommandEncoder> e, __unsafe_unretained id<MTLBuffer> b, NSUInteger off) {
+static void bind_fbuf0(Device *d, M4Render *e, __unsafe_unretained id<MTLBuffer> b, NSUInteger off) {
     if (d->enc_fbuf0 == b) { if (d->enc_foff0 != off) { [e setFragmentBufferOffset:off atIndex:0]; d->enc_foff0 = off; } return; }
     [e setFragmentBuffer:b offset:off atIndex:0]; d->enc_fbuf0 = b; d->enc_foff0 = off;
 }
-static void bind_ftex(Device *d, id<MTLRenderCommandEncoder> e, __unsafe_unretained id<MTLTexture> t, __unsafe_unretained id<MTLSamplerState> s, NSUInteger i) {
+static void bind_ftex(Device *d, M4Render *e, __unsafe_unretained id<MTLTexture> t, __unsafe_unretained id<MTLSamplerState> s, NSUInteger i) {
     if (d->enc_ftex[i] != t) { [e setFragmentTexture:t atIndex:i]; d->enc_ftex[i] = t; }
     if (d->enc_fsmp[i] != s) { [e setFragmentSamplerState:s atIndex:i]; d->enc_fsmp[i] = s; }
 }
-static void bind_vtex(Device *d, id<MTLRenderCommandEncoder> e, __unsafe_unretained id<MTLTexture> t, __unsafe_unretained id<MTLSamplerState> s, NSUInteger i) {
+static void bind_vtex(Device *d, M4Render *e, __unsafe_unretained id<MTLTexture> t, __unsafe_unretained id<MTLSamplerState> s, NSUInteger i) {
     if (d->enc_vtex[i] != t) { [e setVertexTexture:t atIndex:i]; d->enc_vtex[i] = t; }
     if (d->enc_vsmp[i] != s) { [e setVertexSamplerState:s atIndex:i]; d->enc_vsmp[i] = s; }
 }
 // everything a draw needs; 0: skip the draw (the reason was logged)
 static int rtl_want(Device *d);
-static void rtl_bind(Device *d, id<MTLRenderCommandEncoder> e);
+static void rtl_bind(Device *d, M4Render *e);
 static int rfl_want(Device *d);
-static void rfl_bind(Device *d, id<MTLRenderCommandEncoder> e);
+static void rfl_bind(Device *d, M4Render *e);
+static int enh_is_scene_target(const Device *d, const Surf *s);
+static int fn_ready(D3D9Fn *f);
 static int prepare(Device *d, int points, const UpStream *up, uint32_t *instances, int indexed) {
     State *S = &d->st;
     Decl *dc = S->decl;
@@ -3638,6 +3750,15 @@ static int prepare(Device *d, int points, const UpStream *up, uint32_t *instance
     int rfl = !rtl && S->ps && S->ps->enh_cube >= 0 && !flat && !sprite && rfl_want(d);
     if (S->ps) pf = ps_fn(d, S->ps, flat, sprite, rtl, &rfl);
     else { FFPSKey qk; memset(&qk, 0, sizeof qk); ff_ps_key(d, &qk); pf = ff_ps_fn(d, &qk, flat, sprite); }
+    // A draw into the scene target does not wait for the compilation of its shaders or of its pipeline state: while
+    // they compile (about 300 ms for a shader that the Metal shader cache does not have), the draw is skipped, and its
+    // object appears in the first frame after the compilation. The game draws the scene in each frame. Other draws
+    // (post-processing, the HUD, shadow maps, textures that the game can draw only once) wait.
+    int nowait = enh_is_scene_target(d, d->rt[0]);
+    if (nowait && vf && pf && (!fn_ready(vf) || !fn_ready(pf))) {
+        LOG_ONCE("[d3d9] a draw into the scene target is skipped while its shaders compile (first in frame %u)", d->frame + 1);
+        return 0;
+    }
     fn_wait(d, vf); fn_wait(d, pf);
     if (!vf || !vf->fn || !pf || !pf->fn) return 0;
     // pipeline
@@ -3664,12 +3785,17 @@ static int prepare(Device *d, int points, const UpStream *up, uint32_t *instance
     }
     if (d->ds && !d->pass_nods) { pk.dfmt = (uint16_t)d->ds->tex->f->mtl; if (d->ds->tex->f->kind == 2) pk.sfmt = pk.dfmt; }
     pk.samples = (uint8_t)d->rt[0]->tex->ms;
-    id<MTLRenderPipelineState> pso = pso_get(d, &pk, vf, pf);
-    if (!pso) return 0;
+    int pso_pending;
+    id<MTLRenderPipelineState> pso = pso_get(d, &pk, vf, pf, !nowait, &pso_pending);
+    if (!pso) {
+        if (pso_pending) LOG_ONCE("[d3d9] a draw into the scene target is skipped while Metal creates its pipeline state "
+                                  "(first in frame %u)", d->frame + 1);
+        return 0;
+    }
     // textures that need their mipmaps generated (blits, before the render pass)
     for (int s = 0; s < 16; s++) if (pf->samplers >> s & 1) { Tex *t = bound_tex(d, s); if (t && t->mips_dirty) tex_gen_mips(d, t); }
     for (int s = 0; s < 4; s++) if (vf->samplers >> s & 1) { Tex *t = bound_tex(d, 16 + s); if (t && t->mips_dirty) tex_gen_mips(d, t); }
-    id<MTLRenderCommandEncoder> e = begin_pass(d);
+    M4Render *e = begin_pass(d);
     uint64_t serial = d->serial;
     if (pso != d->cur_pso) { [e setRenderPipelineState:pso]; d->cur_pso = pso; }
     id<MTLDepthStencilState> dss = dss_get(d);
@@ -3786,6 +3912,8 @@ static int prepare(Device *d, int points, const UpStream *up, uint32_t *instance
     }
     if (rtl) rtl_bind(d, e);
     if (rfl) rfl_bind(d, e);
+    d->last_vl = pk.vl; memcpy(d->last_cls, cls, sizeof d->last_cls); d->last_present = present; d->last_streams = streams;
+    d->last_vf = vf;
     return 1;
 }
 // vertices (or indices) of `prims` primitives of D3DPRIMITIVETYPE `pt`
@@ -3836,6 +3964,79 @@ static int enh_camera_split(const float (*m)[4], float view[16], float proj[16])
 }
 static int enh_same(const float *x, const float *y, int n) {
     for (int i = 0; i < n; i++) if (fabsf(x[i] - y[i]) > 1e-3f * (1.0f + fabsf(x[i]))) return 0;
+    return 1;
+}
+// cam_shift_add: one object of a scene draw of frame f (lw: its LocalToWorld, 4 registers, row-major). The first
+// object of a frame makes the objects of the frame before it the previous objects (when it is frame f - 1).
+static void cam_shift_add(Device *d, uint32_t f, const float *lw) {
+    if (d->cs_frame != f) {
+        if (d->cs_frame && d->cs_frame + 1 == f) {
+            memcpy(d->cs_prev, d->cs_cur, sizeof d->cs_prev);
+            d->cs_prev_n = d->cs_n; d->cs_prev_frame = d->cs_frame;
+        } else {
+            d->cs_prev_n = 0; d->cs_prev_frame = 0;
+        }
+        d->cs_frame = f; d->cs_n = 0;
+    }
+    if (d->cs_n == CS_MAX) return;
+    float o[12];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 3; c++) {
+            o[r * 3 + c] = lw[r * 4 + c];
+            if (!isfinite(o[r * 3 + c])) return;
+        }
+    for (uint32_t i = 0; i < d->cs_n; i++) if (!memcmp(d->cs_cur[i], o, sizeof o)) return;   // the same object again
+    memcpy(d->cs_cur[d->cs_n++], o, sizeof o);
+}
+static int cs_near(float a, float b, float tol) { return fabsf(a - b) <= tol; }
+// the rows 0 to 2 (rotation and scale) of two objects are equal
+static int cs_same_rot(const float *a, const float *b) {
+    for (int i = 0; i < 9; i++) if (!cs_near(a[i], b[i], 1e-5f * (1.0f + fabsf(a[i])))) return 0;
+    return 1;
+}
+// the support of the shift s: the objects of this frame with an object of the previous frame that has the same rows
+// 0 to 2 and the translation of the object minus s
+static int cs_support(const Device *d, const float s[3]) {
+    int n = 0;
+    for (uint32_t i = 0; i < d->cs_n; i++) {
+        const float *a = d->cs_cur[i];
+        for (uint32_t j = 0; j < d->cs_prev_n; j++) {
+            const float *b = d->cs_prev[j];
+            int k = 0;
+            for (; k < 3; k++) {
+                float t = a[9 + k] - s[k];
+                if (!cs_near(t, b[9 + k], 0.02f + 2e-6f * fabsf(t))) break;
+            }
+            if (k == 3 && cs_same_rot(a, b)) { n++; break; }
+        }
+    }
+    return n;
+}
+// cam_shift: the camera movement from frame f - 1 to frame f in the space of the LocalToWorld of the game (the
+// translation of a static object in frame f minus its translation in frame f - 1: the camera position of frame f - 1
+// minus that of frame f). Unreal Engine 3 draws the scene relative to the camera: its view matrix has no
+// translation, so the reprojection of the camera alone has no movement of the camera. Each pair of objects of the two
+// frames with the same rows 0 to 2 gives a shift; the shift of the most objects (the static ones) is the movement.
+// Returns 0 when the two frames have no such objects, when fewer than two objects share a shift, or when two
+// different shifts have the most objects.
+static int cam_shift(const Device *d, uint32_t f, float sh[3]) {
+    if (d->cs_frame != f || !d->cs_prev_frame || d->cs_prev_frame + 1 != f) return 0;
+    int best = 0, second = 0;
+    float bs[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < d->cs_n; i++)
+        for (uint32_t j = 0; j < d->cs_prev_n; j++) {
+            const float *a = d->cs_cur[i], *b = d->cs_prev[j];
+            if (!cs_same_rot(a, b)) continue;
+            float s[3] = {a[9] - b[9], a[10] - b[10], a[11] - b[11]};
+            int same = best > 0;
+            for (int k = 0; k < 3 && same; k++) same = cs_near(s[k], bs[k], 0.02f + 2e-6f * fabsf(a[9 + k]));
+            if (same) continue;   // the shift of the best support again
+            int n = cs_support(d, s);
+            if (n > best) { second = best; best = n; memcpy(bs, s, sizeof bs); }
+            else if (n > second) second = n;
+        }
+    if (best < 2 || best == second) return 0;
+    memcpy(sh, bs, sizeof bs);
     return 1;
 }
 // counts the camera of one draw; the camera with the most draws in a frame is the scene camera
@@ -3925,6 +4126,7 @@ static int enh_light_of(const float (*m)[4], float out[4]) {
 }
 // a draw that passed prepare(): the light pass and the opaque scene of the back buffer are captured
 static void enh_note_draw(Device *d) {
+    d->enh_view_draw = 0;
     if (!rt_enh) return;
     State *S = &d->st; Surf *r0 = d->rt[0];
     uint32_t f = d->frame + 1;
@@ -3949,6 +4151,15 @@ static void enh_note_draw(Device *d) {
         if (taa && d->ds && enh_is_scene_target(d, r0)) d->taa_ds = d->ds->tex->mtl;
         if (rt_enh->ao <= 0 && rt_enh->contact <= 0 && rt_enh->gi <= 0 && rt_enh->ssr <= 0 && !taa) return;
         if (!d->ds || !enh_is_scene_target(d, r0)) return;
+        // temporal anti-aliasing: the camera of the first depth-writing draw of the foreground (after the clear of the
+        // scene depth buffer). The weapon has its own near plane; taa_fore maps its depth to the scene camera.
+        if (taa && d->taa_fore_frame == f && d->taa_fore_pframe != f && S->rs[RS_ZENABLE] && S->rs[RS_ZWRITEENABLE] &&
+            S->vs && enh_camvs.on) {
+            float v[16], p[16];
+            if (enh_camera_split((const float (*)[4])S->vsf[enh_camvs.creg], v, p) && p[14] != 0.0f && isfinite(p[10]) && isfinite(p[14])) {
+                d->taa_fore_p22 = p[10]; d->taa_fore_p32 = p[14]; d->taa_fore_pframe = f;
+            }
+        }
         if (S->ps && S->ps->enh_light && S->rs[RS_ALPHABLENDENABLE]) d->enh_lit_frame = f;
         // the brightest directional light pass of the frame gives the light of the contact shadows (also the passes
         // after the scene passes of the frame: the next frame uses that light)
@@ -3980,6 +4191,8 @@ static void enh_note_draw(Device *d) {
             }
             d->enh_scene = f;
             enh_camera_vote(d, f, v, p);
+            if (S->vs->enh_l2w >= 0) cam_shift_add(d, f, S->vsf[S->vs->enh_l2w]);
+            d->enh_view_draw = 1;
         } else {
             d->enh_scene = f;
             memcpy(d->enh_sc.view, S->xf[2], sizeof d->enh_sc.view);
@@ -4064,7 +4277,7 @@ static struct {
     uint64_t vgen[RTA_MAXB], igen[RTA_MAXB];  // [slot]: the rt_gen of the vertex and index buffer of the BLAS
     uint32_t last[RTA_MAXB];            // [slot]: the last frame with an instance of the mesh
     uint32_t pendf[RTA_MAXB];           // [slot]: the frame whose build list (pend) has the slot
-    uint32_t used[RTA_MAXB], local[RTA_MAXB];  // [slot]: the build (bgen) of the TLAS that has the BLAS, its index there
+    uint32_t used[RTA_MAXB];            // [slot]: the build (bgen) of the TLAS that has the BLAS
     uint32_t nslots, nfree, free_[RTA_MAXB];
     int32_t hash[RTA_HASH];             // slot + 1 of a mesh (each slot is at most once in the table); 0: empty
     uint32_t pend[RTA_NEWB], npend;     // the slots to build in this frame
@@ -4327,7 +4540,7 @@ static void rta_skin_build(Device *d, uint32_t f) {
     memcpy(bp, rta_skb[b0], (size_t)nreg * 16u);
     uint64_t ser = cur_serial(d);
     uint32_t out[RTA_MAXSK];
-    id<MTLComputeCommandEncoder> ce = [d->cmd computeCommandEncoder];
+    M4Compute *ce = [d->cmd computeCommandEncoder];
     if (!ce) rt_fatal("[d3d9] Metal did not create the skinning encoder");
     [ce setComputePipelineState:rta.skpso];
     [ce setBuffer:bbuf offset:boff atIndex:2];
@@ -4356,12 +4569,15 @@ static void rta_skin_build(Device *d, uint32_t f) {
         RtaSkin *k = &rta.sk[i];
         if (!k->ok) continue;
         VB *ib = (VB *)k->ib;
-        MTLAccelerationStructureTriangleGeometryDescriptor *g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-        g.vertexBuffer = rta.skout[r]; g.vertexBufferOffset = out[i - a];
+        // Metal 4 descriptors: GPU address ranges; the command buffer keeps the buffers (mtl4.h keep:)
+        id<MTLBuffer> ibb = (__bridge id<MTLBuffer>)ib->st.buf;
+        [d->cmd keep:ibb];
+        MTL4AccelerationStructureTriangleGeometryDescriptor *g = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+        g.vertexBuffer = MTL4BufferRangeMake(rta.skout[r].gpuAddress + out[i - a], (uint64_t)k->nv * 12u);
         g.vertexStride = 12; g.vertexFormat = MTLAttributeFormatFloat3;
-        g.indexBuffer = (__bridge id<MTLBuffer>)ib->st.buf; g.indexBufferOffset = ib->st.off + k->ioff;
+        g.indexBuffer = MTL4BufferRangeMake(ibb.gpuAddress + ib->st.off + k->ioff, (uint64_t)k->tris * 3u * (k->i32 ? 4u : 2u));
         g.indexType = k->i32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16; g.triangleCount = k->tris; g.opaque = YES;
-        MTLPrimitiveAccelerationStructureDescriptor *pd = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        MTL4PrimitiveAccelerationStructureDescriptor *pd = [MTL4PrimitiveAccelerationStructureDescriptor new];
         pd.geometryDescriptors = @[g];
         pd.usage = MTLAccelerationStructureUsagePreferFastBuild;   // built and traced in one frame
         MTLAccelerationStructureSizes sz = [d->mtl accelerationStructureSizesWithDescriptor:pd];
@@ -4374,12 +4590,13 @@ static void rta_skin_build(Device *d, uint32_t f) {
         sl[nb] = i; off[nb] = total; nb++;
         total += (sz.buildScratchBufferSize + 255u) & ~(NSUInteger)255u;
     }
+    [d->cmd keep:rta.skout[r]];
     if (!nb) return;
     if (!rta.skscr || rta.skscr.length < total) {
         rta.skscr = [d->mtl newBufferWithLength:total * 3 / 2 options:MTLResourceStorageModePrivate];
         if (!rta.skscr) rt_fatal("[d3d9] out of GPU memory for the skinned ray tracing build (%lu bytes)", (unsigned long)total);
     }
-    id<MTLAccelerationStructureCommandEncoder> e = [d->cmd accelerationStructureCommandEncoder];
+    M4Compute *e = [d->cmd accelerationStructureCommandEncoder];
     if (!e) rt_fatal("[d3d9] Metal did not create the ray tracing build encoder");
     for (uint32_t i = 0; i < nb; i++)
         [e buildAccelerationStructure:rta.skas[r][sl[i]] descriptor:descs[i] scratchBuffer:rta.skscr scratchBufferOffset:off[i]];
@@ -4409,15 +4626,19 @@ static void rta_tlas(Device *d) {
             rta.pendf[s] = 0;
             VB *vb = (VB *)k->vb, *ib = (VB *)k->ib;
             if (vb->rt_gen != rta.vgen[s] || ib->rt_gen != rta.igen[s] || !vb->st.buf || !ib->st.buf) { rta_drop(s); continue; }
-            MTLAccelerationStructureTriangleGeometryDescriptor *g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-            g.vertexBuffer = (__bridge id<MTLBuffer>)vb->st.buf; g.vertexBufferOffset = vb->st.off + k->voff;
+            // Metal 4 descriptors: GPU address ranges (the vertex range ends at the end of the buffer: the mesh has no
+            // vertex count); the command buffer keeps the buffers (mtl4.h keep:)
+            id<MTLBuffer> vbb = (__bridge id<MTLBuffer>)vb->st.buf, ibb = (__bridge id<MTLBuffer>)ib->st.buf;
+            [d->cmd keep:vbb]; [d->cmd keep:ibb];
+            MTL4AccelerationStructureTriangleGeometryDescriptor *g = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+            g.vertexBuffer = MTL4BufferRangeMake(vbb.gpuAddress + vb->st.off + k->voff, (uint64_t)-1);
             g.vertexStride = k->stride; g.vertexFormat = MTLAttributeFormatFloat3;
-            g.indexBuffer = (__bridge id<MTLBuffer>)ib->st.buf; g.indexBufferOffset = ib->st.off + k->ioff;
+            g.indexBuffer = MTL4BufferRangeMake(ibb.gpuAddress + ib->st.off + k->ioff, (uint64_t)k->tris * 3u * (k->i32 ? 4u : 2u));
             g.indexType = k->i32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16; g.triangleCount = k->tris; g.opaque = YES;
-            MTLPrimitiveAccelerationStructureDescriptor *pd = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+            MTL4PrimitiveAccelerationStructureDescriptor *pd = [MTL4PrimitiveAccelerationStructureDescriptor new];
             pd.geometryDescriptors = @[g];
-            // a BLAS is built once and traced in every frame: a slower build for faster rays (macOS 26 and later)
-            if (@available(macOS 26.0, *)) pd.usage = MTLAccelerationStructureUsagePreferFastIntersection;
+            // a BLAS is built once and traced in every frame: a slower build for faster rays
+            pd.usage = MTLAccelerationStructureUsagePreferFastIntersection;
             MTLAccelerationStructureSizes sz = [d->mtl accelerationStructureSizesWithDescriptor:pd];
             id<MTLAccelerationStructure> as = [d->mtl newAccelerationStructureWithSize:sz.accelerationStructureSize];
             if (!as) rt_fatal("[d3d9] out of GPU memory for the ray tracing geometry (%lu bytes)", (unsigned long)sz.accelerationStructureSize);
@@ -4435,7 +4656,7 @@ static void rta_tlas(Device *d) {
                 rta.bscratch = [d->mtl newBufferWithLength:total options:MTLResourceStorageModePrivate];
                 if (!rta.bscratch) rt_fatal("[d3d9] out of GPU memory for the ray tracing build (%lu bytes)", (unsigned long)total);
             }
-            id<MTLAccelerationStructureCommandEncoder> e = [d->cmd accelerationStructureCommandEncoder];
+            M4Compute *e = [d->cmd accelerationStructureCommandEncoder];
             if (!e) rt_fatal("[d3d9] Metal did not create the ray tracing build encoder");
             for (uint32_t i = 0; i < nb; i++)
                 [e buildAccelerationStructure:rta.as[sl[i]] descriptor:descs[i] scratchBuffer:rta.bscratch scratchBufferOffset:off[i]];
@@ -4447,18 +4668,19 @@ static void rta_tlas(Device *d) {
     if (!ni && !nsk) return;
     NSMutableArray *list = [NSMutableArray arrayWithCapacity:256];
     __unsafe_unretained id<MTLBuffer> ibuf; uint32_t ioff;
-    MTLAccelerationStructureInstanceDescriptor *id_ = ring_alloc(d, (ni + nsk) * (uint32_t)sizeof *id_, &ibuf, &ioff);
+    // the instances name their BLAS by resource ID (the Metal 4 instance descriptor has no list of BLAS)
+    MTLIndirectAccelerationStructureInstanceDescriptor *id_ = ring_alloc(d, (ni + nsk) * (uint32_t)sizeof *id_, &ibuf, &ioff);
     uint32_t nd = 0, bg = ++rta.bgen;
     for (uint32_t i = 0; i < ni; i++) {
         uint32_t s = rta.inst[i].b;
         id a = rta.as[s];
         if (a == [NSNull null]) continue;   // its build did not run
-        if (rta.used[s] != bg) { rta.used[s] = bg; rta.local[s] = (uint32_t)list.count; [list addObject:a]; }
+        if (rta.used[s] != bg) { rta.used[s] = bg; [list addObject:a]; }
         memset(&id_[nd], 0, sizeof id_[nd]);
         for (int c = 0; c < 4; c++) for (int j = 0; j < 3; j++) id_[nd].transformationMatrix.columns[c].elements[j] = rta.inst[i].m[c * 3 + j];
         id_[nd].options = MTLAccelerationStructureInstanceOptionOpaque | MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
         id_[nd].mask = RTA_MASK_RIGID;
-        id_[nd].accelerationStructureIndex = rta.local[s];
+        id_[nd].accelerationStructureID = ((id<MTLAccelerationStructure>)a).gpuResourceID;
         nd++;
     }
     uint32_t skr = f % RTA_SKRING;
@@ -4468,15 +4690,19 @@ static void rta_tlas(Device *d) {
         for (int c = 0; c < 4; c++) for (int j = 0; j < 3; j++) id_[nd].transformationMatrix.columns[c].elements[j] = rta.sk[i].m[c * 3 + j];
         id_[nd].options = MTLAccelerationStructureInstanceOptionOpaque | MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
         id_[nd].mask = RTA_MASK_SKIN;
-        id_[nd].accelerationStructureIndex = (uint32_t)list.count;
+        id_[nd].accelerationStructureID = rta.skas[skr][i].gpuResourceID;
         [list addObject:rta.skas[skr][i]];
         nd++;
     }
     if (!nd) return;
-    MTLInstanceAccelerationStructureDescriptor *td = [MTLInstanceAccelerationStructureDescriptor descriptor];
-    td.instancedAccelerationStructures = list; td.instanceCount = nd;
-    td.instanceDescriptorBuffer = ibuf; td.instanceDescriptorBufferOffset = ioff;
-    td.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+    MTL4InstanceAccelerationStructureDescriptor *td = [MTL4InstanceAccelerationStructureDescriptor new];
+    td.instanceCount = nd;
+    td.instanceDescriptorBuffer = MTL4BufferRangeMake(ibuf.gpuAddress + ioff, (uint64_t)nd * sizeof *id_);
+    td.instanceDescriptorStride = sizeof *id_;
+    td.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+    // the build reads the instances and their BLAS
+    [d->cmd keep:ibuf];
+    for (id<MTLAccelerationStructure> x in list) [d->cmd keep:x];
     MTLAccelerationStructureSizes sz = [d->mtl accelerationStructureSizesWithDescriptor:td];
     uint32_t r = rta.ring++ % RTA_RING;
     if (!rta.tlas[r] || rta.tlas[r].size < sz.accelerationStructureSize) {
@@ -4487,14 +4713,14 @@ static void rta_tlas(Device *d) {
         rta.tscratch[r] = [d->mtl newBufferWithLength:sz.buildScratchBufferSize * 3 / 2 + 256u options:MTLResourceStorageModePrivate];
         if (!rta.tscratch[r]) rt_fatal("[d3d9] out of GPU memory for the ray tracing build (%lu bytes)", (unsigned long)sz.buildScratchBufferSize);
     }
-    id<MTLAccelerationStructureCommandEncoder> e = [d->cmd accelerationStructureCommandEncoder];
+    M4Compute *e = [d->cmd accelerationStructureCommandEncoder];
     if (!e) rt_fatal("[d3d9] Metal did not create the ray tracing build encoder");
     [e buildAccelerationStructure:rta.tlas[r] descriptor:td scratchBuffer:rta.tscratch[r] scratchBufferOffset:0];
     [e endEncoding];
     // the command buffer keeps the BLAS of this frame and the TLAS until the GPU completes it; the ring keeps them
     // until a later build uses its entry (the command buffers of the scene passes and of the light passes can come later)
     id<MTLAccelerationStructure> t = rta.tlas[r];
-    [d->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)list; (void)t; (void)cb; }];
+    [d->cmd addCompletedHandler:^(M4Cmd *cb) { (void)list; (void)t; (void)cb; }];
     rta.tlist[r] = list;
     rta.cur = t; rta.cur_list = list; rta.cur_n = nd;
 }
@@ -4548,7 +4774,7 @@ static int rtl_want(Device *d) {
     return rta.tlas_frame == f && rta.cur != nil;
 }
 // prepare (after rtl_want returned 1, the viewport of the draw set): the constants and the TLAS of the light pass
-static void rtl_bind(Device *d, id<MTLRenderCommandEncoder> e) {
+static void rtl_bind(Device *d, M4Render *e) {
     State *S = &d->st;
     RtlConsts c; memset(&c, 0, sizeof c);
     memcpy(c.ivp, d->rtl_ivp, sizeof c.ivp);
@@ -4573,12 +4799,12 @@ static void rtl_bind(Device *d, id<MTLRenderCommandEncoder> e) {
 }
 // the material reflection: rfl_z to 1 (no fragment), in a render pass on d->cmd (no open encoder)
 static void rfl_clear(Device *d) {
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
     rp.colorAttachments[0].texture = d->rfl_z;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> e = [d->cmd renderCommandEncoderWithDescriptor:rp];
+    M4Render *e = [d->cmd renderCommandEncoderWithDescriptor:rp];
     if (!e) rt_fatal("[d3d9] Metal did not create the clear of the material reflection");
     [e endEncoding];
     d->rfl_dirty = 0;
@@ -4622,7 +4848,7 @@ static int rfl_want(Device *d) {
     return 1;
 }
 // prepare (after rfl_want returned 1): the textures of the material reflection, once for each encoder
-static void rfl_bind(Device *d, id<MTLRenderCommandEncoder> e) {
+static void rfl_bind(Device *d, M4Render *e) {
     if (d->enc_rfl) return;
     [e setFragmentTexture:d->dummy[3] atIndex:16];
     [e setFragmentTexture:d->white_cube atIndex:17];
@@ -4643,6 +4869,7 @@ static void rta_frame_end(void) {
     rta.npend = 0; rta.ni = 0;
     rta.nsk = rta.nsk_built = rta.nskb = 0;
 }
+static void sm_replay(Device *d, uint32_t f, const float s[3]);
 // the end of the opaque scene of this frame (a target change, a copy or clear of the back buffer, Present; with
 // d3d9_enh_scene_target: a clear of the scene depth buffer, a copy from the scene target, the post draw): the
 // ambient occlusion, contact shadow and bloom passes run once, on the GPU after the draws recorded so far
@@ -4710,7 +4937,7 @@ static void enh_apply(Device *d) {
     if (enh_st.on && rt_enh->aa >= 1 && enh_camvs.on && d3d9_enh_taa_available(d->mtl)) {
         uint32_t best = 0, n = d->enh_cam_frame == f ? d->enh_ncam : 0;
         for (uint32_t i = 1; i < n; i++) if (d->enh_cam[i].n > d->enh_cam[best].n) best = i;
-        float r[16];
+        float r[16], s[3] = {0.0f, 0.0f, 0.0f};
         const float *rp = NULL;
         if (n) {
             mat_mul(d->enh_cam[best].view, d->enh_cam[best].proj, d->taa_m);   // enh_camera_split: M = view * proj
@@ -4735,13 +4962,544 @@ static void enh_apply(Device *d) {
                 d->fg_cam_frame = f;
             } else LOG_ONCE("[d3d9] frame generation: the scene camera has no near and far plane (near %g, far %g); "
                             "such frames have no generated frame", zn, zf);
-            if (d->taa_prev_frame && d->taa_prev_frame + 1 == f && taa_reproj(d->taa_m, d->taa_prev_m, r)) rp = r;
+            if (d->taa_prev_frame && d->taa_prev_frame + 1 == f) {
+                // the camera of the previous frame with the movement of the camera (cam_shift): a position of this
+                // frame is at position - s in the space of the previous frame, so the previous camera is
+                // translate(-s) * taa_prev_m (row 3 minus s times rows 0 to 2)
+                float pm[16];
+                if (cam_shift(d, f, s)) {
+                    memcpy(pm, d->taa_prev_m, sizeof pm);
+                    for (int j = 0; j < 4; j++)
+                        pm[12 + j] -= s[0] * pm[j] + s[1] * pm[4 + j] + s[2] * pm[8 + j];
+                    if (taa_reproj(d->taa_m, pm, r)) rp = r;
+                } else LOG_ONCE("[d3d9] temporal anti-aliasing: a frame has no camera movement (no two objects of the frame and "
+                                "the frame before it with the same shift); such frames have the motion vectors 0");
+            }
         }
         // the Direct3D half-pixel offset in clip space (the depth buffer can be stored at the render size)
         float hx = d->enh_depth_w ? 1.0f / (float)d->enh_depth_w : 0.0f, hy = d->enh_depth_h ? 1.0f / (float)d->enh_depth_h : 0.0f;
-        if (d3d9_enh_taa_motion(d->mtl, d->cmd, d->enh_depth, rp, 0, hx, hy)) { d->taa_mv_frame = f; d->taa_fore_frame = 0; if (!rp) d->stat_taa_still++; }
+        if (d3d9_enh_taa_motion(d->mtl, d->cmd, d->enh_depth, rp, 0, hx, hy)) {
+            d->taa_mv_frame = f; d->taa_fore_frame = 0;
+            if (!rp) d->stat_taa_still++;
+            else sm_replay(d, f, s);   // the moving objects of the scene (rp: the camera movement s of this frame exists)
+        }
     }
     d->enh_color = d->enh_depth = nil;
+}
+// ---- temporal anti-aliasing: the motion vectors of the foreground (the first-person weapon and arms) ----
+// The game draws the foreground after a clear of the scene depth buffer, with its own camera; the depth reprojection
+// of the scene camera does not apply to it, and the game draws no velocity for it. Its depth-writing draws of a frame
+// (gm_record) are drawn again after the last of them (gm_replay, enh_post_draw) into the motion vectors, with a vertex
+// shader that runs the draw's own vertex shader with its constants of this frame and with the constants of the same
+// draw in the previous frame (gm_vs_entry): the motion of the weapon, its sway and the animation of its bones. The same
+// draw is the draw with the same vertex shader, input layout, buffers and range (in draw order when several are
+// equal). A draw without such a draw in the previous frame keeps the motion 0 (logged).
+#define GM_MAX 64   // the foreground draws of a frame
+typedef struct {
+    uint32_t vhash, streams;
+    uint16_t present; uint8_t cls[16];
+    uint8_t indexed, i32, mt, pad;
+    VLayout vl;
+    const VB *vb[16]; uint32_t voff[16];   // per stream: the buffer and the stream offset
+    const VB *ib;                          // the index buffer
+    uint32_t first, n; int32_t base;       // the first index (indexed) or vertex, the count, the base vertex
+} GmKey;
+typedef struct {
+    GmKey key;                             // zeroed with memset (padding included), compared with memcmp
+    const void *vst[16], *ist;             // the storage of the buffers at the draw (Store.buf) ...
+    uint32_t vsto[16], isto;               // ... and its offset (Store.off): gm_replay draws only from the same storage
+    uint32_t cull, bias;                   // D3DRS_CULLMODE, D3DRS_SLOPESCALEDEPTHBIAS
+    MTLViewport vp;
+    VSConsts k;                            // the constants of the draw (the floats it does not read are 0)
+} GmDraw;
+static struct {
+    uint32_t frame, prev_frame;            // the frames of cur and prev (0: none)
+    uint32_t n, prev_n;
+    GmDraw cur[GM_MAX], prev[GM_MAX];
+    uint8_t cur_ok[GM_MAX], prev_ok[GM_MAX];   // 0: a buffer of the draw was released (gm_forget)
+    NSMutableArray *fns;                   // [draw of cur]: the motion vertex function (D3D9Fn)
+    D3D9Fn *fs;                            // gm_fs
+    NSMutableDictionary *psos;             // GmPsoKey -> the pipeline state
+    id<MTLDepthStencilState> dss;          // depth test "less or equal", no depth write
+    int logged;
+} gm;
+// vb_destroy: the draws that read the buffer are not drawn again, and are no previous draw
+static void gm_forget(const VB *b) {
+    for (uint32_t i = 0; i < gm.n; i++) {
+        if (gm.cur[i].key.ib == b) gm.cur_ok[i] = 0;
+        for (int s = 0; s < 16; s++) if (gm.cur[i].key.vb[s] == b) gm.cur_ok[i] = 0;
+    }
+    for (uint32_t i = 0; i < gm.prev_n; i++) {
+        if (gm.prev[i].key.ib == b) gm.prev_ok[i] = 0;
+        for (int s = 0; s < 16; s++) if (gm.prev[i].key.vb[s] == b) gm.prev_ok[i] = 0;
+    }
+}
+// the motion vertex function of vertex shader vs for an input layout: an entry of vs->fns (the key VSFnKey with
+// points 0x80, which vs_fn does not use)
+static D3D9Fn *gm_vs_fn(Device *d, Shader *vs, const uint8_t *cls, uint16_t present) {
+    VSFnKey k; memset(&k, 0, sizeof k);
+    memcpy(k.cls, cls, 16); k.present = present; k.points = 0x80;
+    NSData *key = [NSData dataWithBytes:&k length:sizeof k];
+    D3D9Fn *f = vs->fns[key];
+    if (!f) {
+        f = compile_fn(d, gm_vs_entry(&vs->info, cls, present), "vs_main", "motion vertex shader", vs->info.hash, &vs->info);
+        if (vs->fns.count >= 256) { [vs->fns removeAllObjects]; vs->memo_vf = nil; }
+        vs->fns[key] = f;
+    }
+    return f;
+}
+// what a motion draw (gm_replay, sm_replay) cannot draw again, for the draw that passed prepare (NULL: it can): no
+// vertex shader, points, fans and lines, instancing, vertices from user memory (DrawPrimitiveUP), vertex textures,
+// alpha test (the depth of the draw then has holes that the motion draw would fill), dynamic buffers
+static const char *gm_cannot(const Device *d, uint32_t pt, int indexed, uint32_t inst, const UpStream *up) {
+    const State *S = &d->st;
+    const char *no = !S->vs ? "a fixed-function vertex stage" : (pt != 4 && pt != 5) ? "no triangle list or strip" :
+                     inst != 1 ? "instancing" : up ? "vertices from user memory" : (indexed && !S->ib) ? "no index buffer" :
+                     !d->last_vf || d->last_vf->samplers ? "vertex textures" : S->rs[RS_ALPHATESTENABLE] ? "alpha test" : NULL;
+    if (!no) for (uint32_t s = 0; s < 16 && !no; s++) if (d->last_streams >> s & 1) {
+        const VB *b = S->stream[s].vb;
+        if (!b || !b->st.buf) no = "a stream without a vertex buffer";
+        else if (b->usage & 0x200) no = "a dynamic vertex buffer";   // D3DUSAGE_DYNAMIC: the game rewrites it in the frame
+    }
+    if (!no && indexed && (S->ib->usage & 0x200)) no = "a dynamic index buffer";
+    return no;
+}
+// the key of the draw that passed prepare (k zeroed), and the storage of its buffers (vst, vsto, ist, isto)
+static void gm_key(const Device *d, GmKey *k, const void **vst, uint32_t *vsto, const void **ist, uint32_t *isto,
+                   uint32_t pt, int indexed, uint32_t first, int32_t base, uint32_t n, int i32) {
+    const State *S = &d->st;
+    k->vhash = S->vs->info.hash; k->streams = d->last_streams; k->present = d->last_present;
+    memcpy(k->cls, d->last_cls, 16);
+    k->indexed = (uint8_t)(indexed != 0); k->i32 = (uint8_t)(i32 != 0); k->mt = (uint8_t)pt;
+    k->vl = d->last_vl;
+    for (uint32_t s = 0; s < 16; s++) if (k->streams >> s & 1) {
+        const VB *b = S->stream[s].vb;
+        k->vb[s] = b; k->voff[s] = S->stream[s].off; vst[s] = b->st.buf; vsto[s] = b->st.off;
+    }
+    if (indexed) { k->ib = S->ib; *ist = S->ib->st.buf; *isto = S->ib->st.off; }
+    k->first = first; k->n = n; k->base = base;
+}
+// a draw of frame f that passed prepare: kept when it is a depth-writing draw of the foreground into the scene depth
+// buffer (after the clear that set taa_fore_frame) that gm_replay can draw again
+static void gm_record(Device *d, uint32_t pt, int indexed, uint32_t first, int32_t base, uint32_t n, int i32, uint32_t inst,
+                      const UpStream *up) {
+    State *S = &d->st;
+    uint32_t f = d->frame + 1;
+    if (!rt_enh || rt_enh->aa < 1 || !enh_st.on || d->taa_fore_frame != f || !d->ds || !d->taa_ds || d->ds->tex->mtl != d->taa_ds)
+        return;
+    if (!S->rs[RS_ZENABLE] || !S->rs[RS_ZWRITEENABLE] || S->rs[RS_ALPHABLENDENABLE] || !d->rt[0] || !enh_is_scene_target(d, d->rt[0]))
+        return;
+    if (gm.frame != f) {
+        if (gm.frame && gm.frame + 1 == f) {
+            memcpy(gm.prev, gm.cur, sizeof gm.prev); memcpy(gm.prev_ok, gm.cur_ok, sizeof gm.prev_ok);
+            gm.prev_n = gm.n; gm.prev_frame = gm.frame;
+        } else { gm.prev_n = 0; gm.prev_frame = 0; }
+        gm.frame = f; gm.n = 0;
+        if (!gm.fns) gm.fns = [NSMutableArray arrayWithCapacity:GM_MAX];
+        [gm.fns removeAllObjects];
+    }
+    const char *no = gm_cannot(d, pt, indexed, inst, up);
+    if (no) {
+        LOG_ONCE("[d3d9] temporal anti-aliasing: a draw of the foreground has %s; its pixels have the motion 0", no);
+        return;
+    }
+    if (gm.n == GM_MAX) {
+        LOG_ONCE("[d3d9] temporal anti-aliasing: the foreground of a frame has more than %d draws; the pixels of the others "
+                 "have the motion 0", GM_MAX);
+        return;
+    }
+    GmDraw *g = &gm.cur[gm.n];
+    memset(g, 0, sizeof *g);
+    gm_key(d, &g->key, g->vst, g->vsto, &g->ist, &g->isto, pt, indexed, first, base, n, i32);
+    g->cull = S->rs[RS_CULLMODE]; g->bias = S->rs[RS_SLOPESCALEDEPTHBIAS];
+    g->vp = d->enc_vp;
+    // the constants as prepare uploaded them: the header and the floats that the shader reads
+    const uint8_t *src = (const uint8_t *)[(__bridge id<MTLBuffer>)d->vsc_up.buf contents] + d->vsc_up.off;
+    int nc = S->vs->info.max_const_f; if (nc > VS_CONST_F) nc = VS_CONST_F; if (nc < 0) nc = 0;
+    memcpy(&g->k, src, offsetof(VSConsts, c) + (size_t)nc * 16);
+    gm.cur_ok[gm.n] = 1;
+    [gm.fns addObject:gm_vs_fn(d, S->vs, d->last_cls, d->last_present)];
+    gm.n++;
+}
+typedef struct { uint64_t vid; VLayout vl; uint16_t dfmt, sfmt; } GmPsoKey;
+// the fragment shader, the pipeline state cache and the depth-stencil state of the motion draws (gm_replay and
+// sm_replay); 0 when the fragment shader did not compile (logged by compile_fn)
+static int gm_setup(Device *d) {
+    if (!gm.fs) {
+        char *src = strdup(gm_fs_src);
+        gm.fs = compile_fn(d, src, "gm_fs", "foreground motion fragment shader", 0, NULL);
+        gm.psos = [NSMutableDictionary new];
+        MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+        dd.depthCompareFunction = MTLCompareFunctionLessEqual;
+        dd.depthWriteEnabled = NO;
+        gm.dss = [d->mtl newDepthStencilStateWithDescriptor:dd];
+        if (!gm.dss) rt_fatal("[d3d9] Metal did not create the depth-stencil state of the foreground motion vectors");
+    }
+    fn_wait(d, gm.fs);
+    return gm.fs->fn != nil;
+}
+// the pipeline state of a motion draw (vertex function vf, input layout vl) into the motion vectors mv with the depth
+// buffer format dfmt; nil when Metal did not create it (logged)
+static id<MTLRenderPipelineState> gm_pso(Device *d, D3D9Fn *vf, const VLayout *vl, id<MTLTexture> mv, MTLPixelFormat dfmt) {
+    int stencil = dfmt == MTLPixelFormatDepth32Float_Stencil8;
+    GmPsoKey pk; memset(&pk, 0, sizeof pk);
+    pk.vid = vf->fid; pk.vl = *vl; pk.dfmt = (uint16_t)dfmt; pk.sfmt = (uint16_t)(stencil ? dfmt : MTLPixelFormatInvalid);
+    NSData *key = [NSData dataWithBytes:&pk length:sizeof pk];
+    id pso = gm.psos[key];
+    if (!pso) {
+        PSOKey dk; memset(&dk, 0, sizeof dk);
+        dk.vl = *vl;
+        dk.c[0].fmt = (uint16_t)mv.pixelFormat; dk.c[0].mask = (uint8_t)MTLColorWriteMaskAll;
+        dk.dfmt = pk.dfmt; dk.sfmt = pk.sfmt; dk.samples = 1;
+        NSError *err = nil;
+        pso = [d->mtl newRenderPipelineStateWithDescriptor:pso_desc(&dk, vf->fn, gm.fs->fn) error:&err];
+        if (!pso) {
+            rt_log("[d3d9] temporal anti-aliasing: the pipeline state of the motion vectors of a draw was not created: %s",
+                   err.localizedDescription.UTF8String);
+            pso = [NSNull null];
+        }
+        if (gm.psos.count >= 1024) [gm.psos removeAllObjects];
+        gm.psos[key] = pso;
+    }
+    return pso == [NSNull null] ? nil : pso;
+}
+// a render encoder of the motion draws into mv with the depth (and stencil) of ds, which they test and do not change
+static M4Render *gm_encoder(Device *d, id<MTLTexture> mv, id<MTLTexture> ds, NSString *label) {
+    if (d->pend.active) begin_pass_flush_clear(d);
+    ensure_cmd(d);
+    end_encoders(d);
+    MTL4RenderPassDescriptor *p = [MTL4RenderPassDescriptor new];
+    p.colorAttachments[0].texture = mv;
+    p.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    p.depthAttachment.texture = ds;
+    p.depthAttachment.loadAction = MTLLoadActionLoad;
+    p.depthAttachment.storeAction = MTLStoreActionStore;
+    if (ds.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+        p.stencilAttachment.texture = ds;
+        p.stencilAttachment.loadAction = MTLLoadActionLoad;
+        p.stencilAttachment.storeAction = MTLStoreActionStore;
+    }
+    M4Render *e = [d->cmd renderCommandEncoderWithDescriptor:p];
+    if (!e) rt_fatal("[d3d9] Metal did not create the render encoder of the %s", label.UTF8String);
+    [e setLabel:label];
+    [e setDepthStencilState:gm.dss];
+    [e setFrontFacingWinding:MTLWindingClockwise];
+    return e;
+}
+// one motion draw: the draw of key k with its state (g: cull, bias, viewport), the constants of this frame kc and of
+// the previous frame kp (klen bytes each; the rest of VSConsts is 0)
+static void gm_draw(Device *d, M4Render *e, id<MTLRenderPipelineState> pso, const GmKey *k, uint32_t cull, uint32_t bias,
+                    const MTLViewport *vp, const void *kc_src, const void *kp_src, size_t klen, uint64_t serial) {
+    [e setRenderPipelineState:pso];
+    [e setCullMode:cull == 2 ? MTLCullModeFront : cull == 3 ? MTLCullModeBack : MTLCullModeNone];
+    [e setDepthBias:0 slopeScale:fbits(bias) clamp:0];
+    [e setViewport:*vp];
+    float half[2] = {(float)vp->width * 0.5f, (float)vp->height * 0.5f};
+    [e setFragmentBytes:half length:sizeof half atIndex:0];
+    __unsafe_unretained id<MTLBuffer> cb; uint32_t co;
+    uint8_t *kc = ring_alloc(d, sizeof(VSConsts), &cb, &co);
+    memcpy(kc, kc_src, klen); memset(kc + klen, 0, sizeof(VSConsts) - klen);
+    [e setVertexBuffer:cb offset:co atIndex:0];
+    uint8_t *kp = ring_alloc(d, sizeof(VSConsts), &cb, &co);
+    memcpy(kp, kp_src, klen); memset(kp + klen, 0, sizeof(VSConsts) - klen);
+    [e setVertexBuffer:cb offset:co atIndex:GM_PREV_BUF];
+    for (uint32_t s = 0; s < 16; s++) if (k->streams >> s & 1) {
+        VB *b = (VB *)k->vb[s];
+        [e setVertexBuffer:(__bridge id<MTLBuffer>)b->st.buf offset:b->st.off + k->voff[s] atIndex:1 + s];
+        b->last_use = serial;
+    }
+    MTLPrimitiveType mt = k->mt == 5 ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
+    if (k->indexed) {
+        VB *ib = (VB *)k->ib;
+        [e drawIndexedPrimitives:mt indexCount:k->n indexType:k->i32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                     indexBuffer:(__bridge id<MTLBuffer>)ib->st.buf indexBufferOffset:ib->st.off + k->first * (k->i32 ? 4u : 2u)
+                   instanceCount:1 baseVertex:k->base baseInstance:0];
+        ib->last_use = serial;
+    } else [e drawPrimitives:mt vertexStart:k->first vertexCount:k->n instanceCount:1];
+}
+// the buffers of a recorded draw still have the storage they had at the draw
+static int gm_same_storage(const GmKey *k, const void *const *vst, const uint32_t *vsto, const void *ist, uint32_t isto) {
+    if (k->indexed && (k->ib->st.buf != ist || k->ib->st.off != isto)) return 0;
+    for (uint32_t s = 0; s < 16; s++) if (k->streams >> s & 1)
+        if (k->vb[s]->st.buf != vst[s] || k->vb[s]->st.off != vsto[s]) return 0;
+    return 1;
+}
+// the draws of the foreground of frame f again, into the motion vectors (after d3d9_enh_taa_motion of the foreground)
+static void gm_replay(Device *d, uint32_t f) {
+    id<MTLTexture> mv = d3d9_enh_taa_motion_target(), ds = d->taa_ds;
+    if (gm.frame != f || !gm.n || !mv || !ds || ds.sampleCount != 1) return;
+    if (mv.width != ds.width || mv.height != ds.height) {
+        LOG_ONCE("[d3d9] temporal anti-aliasing: the motion vectors (%lux%lu) and the depth buffer of the foreground (%lux%lu) "
+                 "differ in size; the foreground has the motion 0", (unsigned long)mv.width, (unsigned long)mv.height,
+                 (unsigned long)ds.width, (unsigned long)ds.height);
+        return;
+    }
+    if (!gm.prev_frame || gm.prev_frame + 1 != f) return;   // no previous frame: the foreground keeps the motion 0
+    if (!gm_setup(d)) return;
+    MTLPixelFormat dfmt = ds.pixelFormat;
+    // the previous draw of each draw: the first unused draw of the previous frame with the same key
+    uint8_t used[GM_MAX] = {0};
+    int pj[GM_MAX];
+    uint32_t nm = 0;
+    for (uint32_t i = 0; i < gm.n; i++) {
+        pj[i] = -1;
+        if (!gm.cur_ok[i]) continue;
+        for (uint32_t j = 0; j < gm.prev_n; j++)
+            if (!used[j] && gm.prev_ok[j] && !memcmp(&gm.cur[i].key, &gm.prev[j].key, sizeof(GmKey))) { pj[i] = (int)j; used[j] = 1; nm++; break; }
+        if (pj[i] < 0)
+            LOG_ONCE("[d3d9] temporal anti-aliasing: a draw of the foreground has no draw with the same shader, buffers and range "
+                     "in the previous frame; its pixels have the motion 0");
+    }
+    if (!nm) return;
+    M4Render *e = gm_encoder(d, mv, ds, @"TAA foreground motion");
+    uint64_t serial = cur_serial(d);
+    uint32_t drawn = 0;
+    for (uint32_t i = 0; i < gm.n; i++) {
+        if (pj[i] < 0) continue;
+        const GmDraw *g = &gm.cur[i], *q = &gm.prev[pj[i]];
+        D3D9Fn *vf = gm.fns[i];
+        fn_wait(d, vf);
+        if (!vf->fn) continue;   // the compilation failed (logged by compile_fn)
+        // the buffers still hold what the draw read: the same storage as at the draw
+        if (!gm_same_storage(&g->key, g->vst, g->vsto, g->ist, g->isto)) {
+            LOG_ONCE("[d3d9] temporal anti-aliasing: a buffer of a draw of the foreground changed its storage after the draw; "
+                     "its pixels have the motion 0");
+            continue;
+        }
+        id<MTLRenderPipelineState> pso = gm_pso(d, vf, &g->key.vl, mv, dfmt);
+        if (!pso) continue;
+        gm_draw(d, e, pso, &g->key, g->cull, g->bias, &g->vp, &g->k, &q->k, sizeof(VSConsts), serial);
+        drawn++;
+    }
+    [e endEncoding];
+    if (drawn && !gm.logged) {
+        rt_log("[d3d9] temporal anti-aliasing: the foreground has the motion of its draws (%u of %u draws in the first frame)", drawn, gm.n);
+        gm.logged = 1;
+    }
+}
+// ---- temporal anti-aliasing: the motion vectors of the moving objects of the scene ----
+// The game draws its velocity buffer only in the main menu (taa_vel); in the levels the motion vectors have only the
+// motion of the camera (the depth reprojection of enh_apply). The depth-writing draws of the scene view whose vertex
+// shader has a "LocalToWorld" (sm_record) are kept with their constants. After the motion vectors of the camera, each
+// draw whose object moved since the previous frame is drawn again into the motion vectors with the scene depth buffer
+// (sm_replay), as the foreground is (gm_vs_entry: its vertex shader with its constants of this frame and with those of
+// the same draw in the previous frame). The object of a draw moved when its LocalToWorld has other rows 0 to 2
+// (rotation and scale), or a translation that moved by another amount than the camera (cam_shift), or when the bone
+// matrices of the draw changed (skinned meshes: the animation). The same draw is the draw with the same key (GmKey; in
+// draw order when several are equal). A draw without such a draw in the previous frame (an object that came into
+// view) has the motion of the camera.
+#define SM_MAX 8192           // the recorded scene draws of a frame
+#define SM_HASH 16384         // the buckets of the table of the draws of the previous frame (a power of 2)
+#define SM_ARENA (32u << 20)  // the bytes of the constants of the draws of a frame
+#define SM_DEAD 1024          // the released buffers and shaders of the last two frames
+#define SM_REPLAY 1024        // the moving draws of a frame that are drawn again
+typedef struct {
+    GmKey key;                // zeroed with memset (padding included), compared with memcmp
+    Shader *vs;
+    const void *vst[16], *ist;   // the storage of the buffers at the draw (gm_same_storage)
+    uint32_t vsto[16], isto;
+    uint32_t cull, bias;      // D3DRS_CULLMODE, D3DRS_SLOPESCALEDEPTHBIAS
+    MTLViewport vp;
+    uint32_t koff, klen;      // the constants in the arena: VSConsts up to the registers that the shader reads
+    int l2w, bones;           // the registers of "LocalToWorld" and of "BoneMatrices" (-1: none)
+    uint64_t h;               // the hash of key
+    int32_t next;             // the previous frame: the next draw of the same bucket (draw order), -1: none
+    uint8_t used;             // the previous frame: sm_replay matched the draw to a draw of this frame
+} SmDraw;
+static struct {
+    uint32_t frame, prev_frame;           // the frames of cur and prev (0: none)
+    uint32_t n, prev_n, cap;              // the draws of cur and prev, the capacity of each array
+    SmDraw *cur, *prev;
+    uint8_t *ka, *pka;                    // the constants of the draws of cur and prev
+    uint32_t kused, kcap, pkcap;
+    int32_t head[SM_HASH];                // prev: the first draw of each bucket, -1: none
+    const void *dead[SM_DEAD];            // the buffers and shaders released (sm_forget) ...
+    uint32_t dead_f[SM_DEAD], ndead;      // ... in the frames dead_f (the last two frames)
+    uint32_t dead_full;                   // a frame in which more than SM_DEAD were released (0: none)
+    int logged;
+} sm;
+// vb_destroy, shader_destroy: a draw with the buffer or shader o is not drawn again and is no previous draw
+static void sm_forget(const Device *d, const void *o) {
+    if (!sm.frame) return;
+    if (sm.ndead == SM_DEAD) { sm.dead_full = d->frame + 1; return; }
+    sm.dead[sm.ndead] = o; sm.dead_f[sm.ndead++] = d->frame + 1;
+}
+static int sm_alive(const SmDraw *g) {
+    for (uint32_t i = 0; i < sm.ndead; i++) {
+        const void *o = sm.dead[i];
+        if (o == g->vs || o == g->key.ib) return 0;
+        for (int s = 0; s < 16; s++) if (o == g->key.vb[s]) return 0;
+    }
+    return 1;
+}
+// the first draw of frame f: the draws of the frame before it become the previous draws (when it is frame f - 1)
+static void sm_roll(uint32_t f) {
+    if (sm.frame && sm.frame + 1 == f) {
+        SmDraw *t = sm.prev; sm.prev = sm.cur; sm.cur = t;
+        uint8_t *ka = sm.pka; sm.pka = sm.ka; sm.ka = ka;
+        uint32_t c = sm.pkcap; sm.pkcap = sm.kcap; sm.kcap = c;
+        sm.prev_n = sm.n; sm.prev_frame = sm.frame;
+    } else { sm.prev_n = 0; sm.prev_frame = 0; }
+    sm.frame = f; sm.n = 0; sm.kused = 0;
+    memset(sm.head, 0xff, sizeof sm.head);
+    for (uint32_t j = sm.prev_n; j-- > 0;) {
+        SmDraw *q = &sm.prev[j];
+        uint32_t b = (uint32_t)q->h & (SM_HASH - 1);
+        q->next = sm.head[b]; sm.head[b] = (int32_t)j; q->used = 0;
+    }
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < sm.ndead; i++)
+        if (sm.dead_f[i] + 1 >= f) { sm.dead[k] = sm.dead[i]; sm.dead_f[k++] = sm.dead_f[i]; }
+    sm.ndead = k;
+    if (sm.dead_full && sm.dead_full + 1 < f) sm.dead_full = 0;
+}
+// a draw of frame f that passed prepare: kept when it is a depth-writing draw of the scene view (enh_note_draw) with a
+// LocalToWorld that sm_replay can draw again
+static void sm_record(Device *d, uint32_t pt, int indexed, uint32_t first, int32_t base, uint32_t n, int i32, uint32_t inst,
+                      const UpStream *up) {
+    State *S = &d->st;
+    uint32_t f = d->frame + 1;
+    if (!d->enh_view_draw || !rt_enh || rt_enh->aa < 1 || !enh_st.on || !enh_camvs.on || d->taa_fore_frame == f || !S->vs ||
+        S->vs->enh_l2w < 0)
+        return;
+    if (sm.frame != f) sm_roll(f);
+    const char *no = gm_cannot(d, pt, indexed, inst, up);
+    if (no) {
+        LOG_ONCE("[d3d9] temporal anti-aliasing: a draw of the scene has %s; when its object moves, its pixels have only the "
+                 "motion of the camera", no);
+        return;
+    }
+    int nc = S->vs->info.max_const_f; if (nc > VS_CONST_F) nc = VS_CONST_F;
+    if (S->vs->enh_l2w + 4 > nc) {
+        LOG_ONCE("[d3d9] temporal anti-aliasing: a vertex shader of the scene does not read its LocalToWorld (registers %d to %d, "
+                 "it reads %d); when the object of its draws moves, their pixels have only the motion of the camera",
+                 S->vs->enh_l2w, S->vs->enh_l2w + 3, nc);
+        return;
+    }
+    if (sm.n == SM_MAX) {
+        LOG_ONCE("[d3d9] temporal anti-aliasing: the scene of a frame has more than %d draws; when the objects of the others "
+                 "move, their pixels have only the motion of the camera", SM_MAX);
+        return;
+    }
+    uint32_t klen = (uint32_t)(offsetof(VSConsts, c) + (size_t)nc * 16), kstep = (klen + 15u) & ~15u;
+    if (kstep > SM_ARENA - sm.kused) {
+        LOG_ONCE("[d3d9] temporal anti-aliasing: the constants of the scene draws of a frame need more than %u MB; when the "
+                 "objects of the others move, their pixels have only the motion of the camera", SM_ARENA >> 20);
+        return;
+    }
+    if (sm.n == sm.cap) {
+        uint32_t cap = sm.cap ? sm.cap * 2 : 1024;
+        SmDraw *c = realloc(sm.cur, cap * sizeof *c);
+        if (!c) rt_fatal("[d3d9] out of memory for the draws of the motion vectors of moving objects");
+        sm.cur = c;
+        SmDraw *p = realloc(sm.prev, cap * sizeof *p);
+        if (!p) rt_fatal("[d3d9] out of memory for the draws of the motion vectors of moving objects");
+        sm.prev = p; sm.cap = cap;
+    }
+    if (sm.kused + kstep > sm.kcap) {
+        uint32_t cap = sm.kcap ? sm.kcap : (1u << 20);
+        while (cap < sm.kused + kstep) cap *= 2;
+        if (cap > SM_ARENA) cap = SM_ARENA;
+        uint8_t *a = realloc(sm.ka, cap);
+        if (!a) rt_fatal("[d3d9] out of memory for the constants of the motion vectors of moving objects");
+        sm.ka = a; sm.kcap = cap;
+    }
+    SmDraw *g = &sm.cur[sm.n];
+    memset(g, 0, sizeof *g);
+    gm_key(d, &g->key, g->vst, g->vsto, &g->ist, &g->isto, pt, indexed, first, base, n, i32);
+    g->vs = S->vs;
+    g->cull = S->rs[RS_CULLMODE]; g->bias = S->rs[RS_SLOPESCALEDEPTHBIAS];
+    g->vp = d->enc_vp;
+    // the constants as prepare uploaded them: the header and the floats that the shader reads
+    memcpy(sm.ka + sm.kused, (const uint8_t *)[(__bridge id<MTLBuffer>)d->vsc_up.buf contents] + d->vsc_up.off, klen);
+    g->koff = sm.kused; g->klen = klen; sm.kused += kstep;
+    g->l2w = S->vs->enh_l2w;
+    g->bones = S->vs->enh_bones >= 0 && S->vs->enh_bones < nc ? S->vs->enh_bones : -1;
+    g->h = rta_hash(&g->key, sizeof g->key);
+    g->next = -1;
+    sm.n++;
+}
+// the object of draw g moved since its draw q of the previous frame (s: the camera movement, cam_shift)
+static int sm_moved(const SmDraw *g, const SmDraw *q, const float s[3]) {
+    const float *a = (const float *)(sm.ka + g->koff + offsetof(VSConsts, c));
+    const float *b = (const float *)(sm.pka + q->koff + offsetof(VSConsts, c));
+    const float *la = a + g->l2w * 4, *lb = b + q->l2w * 4;   // row-major, the translation in row 3
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            if (!cs_near(la[r * 4 + c], lb[r * 4 + c], 1e-5f * (1.0f + fabsf(la[r * 4 + c])))) return 1;
+    for (int c = 0; c < 3; c++) {
+        float t = la[12 + c] - s[c];
+        if (!cs_near(t, lb[12 + c], 0.02f + 2e-6f * fabsf(t))) return 1;
+    }
+    if (g->bones >= 0 && memcmp(a + g->bones * 4, b + g->bones * 4, g->klen - offsetof(VSConsts, c) - (size_t)g->bones * 16)) return 1;
+    return 0;
+}
+// the compilation of f ended (without waiting for it)
+static int fn_ready(D3D9Fn *f) {
+    if (!f->pending) return 1;
+    if (dispatch_semaphore_wait(f->pending, DISPATCH_TIME_NOW) != 0) return 0;
+    f->pending = nil;
+    return 1;
+}
+// the moving objects of the scene of frame f again, into the motion vectors (after d3d9_enh_taa_motion of the camera in
+// enh_apply, with the camera movement s)
+static void sm_replay(Device *d, uint32_t f, const float s[3]) {
+    id<MTLTexture> mv = d3d9_enh_taa_motion_target(), ds = d->enh_depth;
+    if (sm.frame != f || !sm.n || !sm.prev_frame || sm.prev_frame + 1 != f || !mv || !ds || ds.sampleCount != 1) return;
+    if (mv.width != ds.width || mv.height != ds.height) return;   // d3d9_enh_taa_motion makes mv the size of enh_depth
+    if (d->taa_vel_frame && d->taa_vel_frame + 1 >= f) {
+        LOG_ONCE("[d3d9] temporal anti-aliasing: the game draws a velocity buffer (main menu); its moving objects have the motion "
+                 "of the velocity buffer and are not drawn again");
+        return;
+    }
+    if (sm.dead_full) {
+        LOG_ONCE("[d3d9] temporal anti-aliasing: more than %d buffers and shaders were released in two frames; such frames "
+                 "have only the motion of the camera", SM_DEAD);
+        return;
+    }
+    if (!gm_setup(d)) return;
+    uint32_t cur[SM_REPLAY], prev[SM_REPLAY], nm = 0;
+    for (uint32_t i = 0; i < sm.n; i++) {
+        const SmDraw *g = &sm.cur[i];
+        int32_t j = sm.head[(uint32_t)g->h & (SM_HASH - 1)];
+        while (j >= 0 && (sm.prev[j].used || sm.prev[j].h != g->h || memcmp(&sm.prev[j].key, &g->key, sizeof(GmKey))))
+            j = sm.prev[j].next;
+        if (j < 0) continue;
+        SmDraw *q = &sm.prev[j];
+        q->used = 1;
+        if (q->klen != g->klen || !sm_moved(g, q, s)) continue;
+        // the buffers and the shader of the two draws exist, and the buffers still hold what the draw read
+        if (!sm_alive(g) || !sm_alive(q) || !gm_same_storage(&g->key, g->vst, g->vsto, g->ist, g->isto)) continue;
+        if (nm == SM_REPLAY) {
+            LOG_ONCE("[d3d9] temporal anti-aliasing: a frame has more than %d draws of moving objects; the pixels of the "
+                     "others have only the motion of the camera", SM_REPLAY);
+            break;
+        }
+        cur[nm] = i; prev[nm++] = (uint32_t)j;
+    }
+    if (!nm) return;
+    MTLPixelFormat dfmt = ds.pixelFormat;
+    M4Render *e = nil;
+    uint64_t serial = 0;
+    uint32_t drawn = 0;
+    for (uint32_t m = 0; m < nm; m++) {
+        const SmDraw *g = &sm.cur[cur[m]], *q = &sm.prev[prev[m]];
+        D3D9Fn *vf = gm_vs_fn(d, g->vs, g->key.cls, g->key.present);
+        if (!fn_ready(vf)) continue;   // compiling: until it ends, the draw has the motion of the camera
+        if (!vf->fn) continue;         // the compilation failed (logged by compile_fn)
+        id<MTLRenderPipelineState> pso = gm_pso(d, vf, &g->key.vl, mv, dfmt);
+        if (!pso) continue;
+        if (!e) { e = gm_encoder(d, mv, ds, @"TAA scene object motion"); serial = cur_serial(d); }
+        gm_draw(d, e, pso, &g->key, g->cull, g->bias, &g->vp, sm.ka + g->koff, sm.pka + q->koff, g->klen, serial);
+        drawn++;
+    }
+    if (e) [e endEncoding];
+    if (drawn && !sm.logged) {
+        rt_log("[d3d9] temporal anti-aliasing: the moving objects of the scene have the motion of their draws (%u draws in the "
+               "first frame)", drawn);
+        sm.logged = 1;
+    }
 }
 // d3d9_enh_scene_target: before the draw of the replaced UberPostProcess shader. Ambient occlusion and contact
 // shadows (when no copy from the scene target came first in this frame), then the temporal anti-aliasing and the bloom
@@ -4783,22 +5541,38 @@ static void enh_post_draw(Device *d) {
         int jittered = d->taa_last && d->taa_last + 1 == f;
         uint32_t phases = taa_phases(t);
         float jx = 0.0f, jy = 0.0f;
-        if (jittered) d3d9_enh_taa_jitter(f, phases, &jx, &jy);
+        if (jittered) d3d9_enh_taa_jitter(f, phases, (uint32_t)scene.width, t->w, &jx, &jy);
         // the motion of moving objects alone for the histories of the next frame (while taa_mv holds the motion of the
-        // camera), then the motion of moving objects from the velocity buffer of the game, then the foreground (motion 0)
+        // camera), then the motion of moving objects from the velocity buffer of the game, then the foreground (gm_replay)
         if (d->taa_vel_frame == f && d->taa_vel_ok &&
             d3d9_enh_obj_motion(d->mtl, d->cmd, d->taa_vel, d->taa_vel_ivs[0], d->taa_vel_ivs[1], f))
             LOG_ONCE("[d3d9] the histories of the scene effects use the motion of moving objects of the previous frame");
         if (d->taa_vel_frame == f && d->taa_vel_ok &&
             d3d9_enh_taa_velocity(d->mtl, d->cmd, d->taa_vel, d->taa_vel_ivs[0], d->taa_vel_ivs[1])) d->stat_vel++;
         if (d->taa_mask_ok == f) d->stat_mask++;
-        if (d->taa_fore_frame == f) d3d9_enh_taa_motion(d->mtl, d->cmd, d->taa_ds, NULL, 1, 0.0f, 0.0f);
-        // the sharpness of contrast-adaptive sharpening for rt_enh.h sharpen 0 .. 3
-        static const float sharp[4] = {0.0f, 0.3f, 0.6f, 1.0f};
+        if (d->taa_fore_frame == f) {
+            // the depth of the foreground in the depth space of the scene camera (rt_enh.h d3d9_enh_taa_motion)
+            float ka = 1.0f, kb = 0.0f;
+            if (d->taa_fore_pframe == f && d->fg_cam_frame == f) {
+                ka = d->fg_proj[14] / d->taa_fore_p32; kb = d->fg_proj[10] - d->taa_fore_p22 * ka;
+                LOG_ONCE("[d3d9] temporal anti-aliasing: the foreground has its own projection (P22 %g, P32 %g; the scene camera "
+                         "P22 %g, P32 %g); its depth is mapped to the scene camera", d->taa_fore_p22, d->taa_fore_p32,
+                         d->fg_proj[10], d->fg_proj[14]);
+            } else LOG_ONCE("[d3d9] temporal anti-aliasing: a frame has a foreground without a perspective camera, or no scene "
+                            "camera; the depth of such a foreground is not mapped to the scene camera");
+            if (d3d9_enh_taa_motion(d->mtl, d->cmd, d->taa_ds, NULL, 1, ka, kb)) gm_replay(d, f);
+        }
+        // the output size is the Direct3D size of the scene; its storage is smaller with upscaling
+        // MTSR takes the near and far plane of the scene camera (fg_cam: the last frame that had them)
+        int engine = RT_ENH_TAA_OF(rt_enh->aa);
+        // rt_enh.h sharpen 0 .. 3: the sharpness of contrast-adaptive sharpening (MetalFX), or of the sharpening of MTSR
+        // (0.5: the default of MTSR)
+        static const float sharp_cas[4] = {0.0f, 0.3f, 0.6f, 1.0f}, sharp_mtsr[4] = {0.0f, 0.25f, 0.5f, 1.0f};
+        const float *sharp = engine == RT_ENH_TAA_MTSR ? sharp_mtsr : sharp_cas;
         float sh = rt_enh->sharpen >= 0 && rt_enh->sharpen <= 3 ? sharp[rt_enh->sharpen] : 0.0f;
         id<MTLTexture> o = nil;
-        // the output size is the Direct3D size of the scene; its storage is smaller with upscaling
-        if (d3d9_enh_taa(d->mtl, d->cmd, scene, t->w, t->h, jx, jy, !jittered, (int)phases, sh, d->taa_mask_ok == f, &o)) {
+        float zn = d->fg_cam_frame ? d->fg_cam[1] : 0.0f, zf = d->fg_cam_frame ? d->fg_cam[2] : 0.0f;
+        if (d3d9_enh_taa(d->mtl, d->cmd, scene, t->w, t->h, jx, jy, !jittered, (int)phases, sh, d->taa_mask_ok == f, engine, zn, zf, &o)) {
             d->taa_last = f;
             d->stat_taa++;
             if (!jittered) d->stat_taa_reset++;
@@ -4894,7 +5668,8 @@ static id<MTLTexture> fg_frame(Device *d, Tex *bt, id<MTLTexture> img, double *h
 }
 // MetalFX reactive mask: before the first translucent draw of the scene view in a frame (after its depth-writing
 // draws), a copy of the scene target. A draw of another view (the planar reflection: a viewport that does not cover the
-// depth buffer) does not start it.
+// depth buffer) does not start it. The height fog draw does not start it: the fog is a smooth pass over the whole
+// scene, not an effect, so the copy comes after it and the mask holds only the effects (fire, smoke, sparks).
 // d3d9_enh_scene_target: the draw starts the height fog and the translucent draws of the scene view. Unreal Engine 3
 // draws the opaque scene, then its light passes, then the height fog and the translucent objects (fire, smoke,
 // sparks). The draw is the height fog draw, or a draw after a light pass of this frame with blending and no depth
@@ -4914,6 +5689,7 @@ static void taa_pre_draw(Device *d) {
     if (!rt_enh || rt_enh->aa < 1 || d->taa_pre_frame == f || d->enh_scene != f || !r0 || !d->ds || !d->taa_ds) return;
     if (d->ds->tex->mtl != d->taa_ds || !enh_is_translucent(d)) return;
     if (S->vp[0] || S->vp[1] || S->vp[2] != d->ds->w || S->vp[3] != d->ds->h) return;
+    if (S->ps->enh_fog) return;   // the height fog: the next translucent draw of this frame takes the copy
     d->taa_pre_frame = f;
     d->taa_pre_src = nil;
     if (!d3d9_enh_taa_reactive_available(d->mtl)) return;
@@ -4944,8 +5720,10 @@ static uint32_t draw(Device *d, uint32_t pt, uint32_t prims, int indexed, uint32
     if (!prepare(d, pt == 1, up, &inst, indexed)) { d->stat_skipped++; return D3D_OK; }
     d->stat_draws++;
     enh_note_draw(d);
+    gm_record(d, pt, indexed, first, base, n, i32, inst, up);
+    sm_record(d, pt, indexed, first, base, n, i32, inst, up);
     if (!up) rta_capture(d, pt, prims, indexed, first, base, i32, icpu, inst);
-    id<MTLRenderCommandEncoder> e = d->enc;
+    M4Render *e = d->enc;
     if (pt == 6) {
         // triangle fan -> triangle list: (0, i + 1, i + 2)
         __unsafe_unretained id<MTLBuffer> fb; uint32_t fo;
@@ -4971,24 +5749,24 @@ static uint32_t draw(Device *d, uint32_t pt, uint32_t prims, int indexed, uint32
 
 // ---------------- copies, fills and presentation ----------------
 // a render pass of its own on one color target (the current pass ends; the next draw starts a new one)
-static id<MTLRenderCommandEncoder> util_pass(Device *d, id<MTLTexture> tex, NSUInteger level, NSUInteger slice, int clear,
+static M4Render *util_pass(Device *d, id<MTLTexture> tex, NSUInteger level, NSUInteger slice, int clear,
                                              MTLClearColor cc) {
     if (d->pend.active) begin_pass_flush_clear(d);
     ensure_cmd(d);
     end_encoders(d);
-    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTL4RenderPassDescriptor *p = [MTL4RenderPassDescriptor new];
     p.colorAttachments[0].texture = tex;
     p.colorAttachments[0].level = level;
     p.colorAttachments[0].slice = slice;
     p.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
     p.colorAttachments[0].clearColor = cc;
     p.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> e = [d->cmd renderCommandEncoderWithDescriptor:p];
+    M4Render *e = [d->cmd renderCommandEncoderWithDescriptor:p];
     if (!e) rt_fatal("[d3d9] Metal did not create a render encoder for a copy");
     return e;
 }
 // draw `src` (rectangle sr of a sw x sh image) into rectangle dr of a dw x dh target
-static void util_quad(Device *d, id<MTLRenderCommandEncoder> e, char tag, int blend, MTLPixelFormat dfmt, id<MTLTexture> src,
+static void util_quad(Device *d, M4Render *e, char tag, int blend, MTLPixelFormat dfmt, id<MTLTexture> src,
                       id<MTLSamplerState> smp, const int32_t *sr, uint32_t sw, uint32_t sh, const int32_t *dr, uint32_t dw, uint32_t dh,
                       __unsafe_unretained id<MTLBuffer> fbuf, uint32_t foff, const uint32_t *fbytes) {
     UtilKey k; memset(&k, 0, sizeof k);
@@ -5046,7 +5824,7 @@ static uint32_t stretch_rect(Device *d, Surf *s, uint32_t srp, Surf *t, uint32_t
                                                                textureType:MTLTextureType2D
                                                                     levels:NSMakeRange(s->level, 1)
                                                                     slices:NSMakeRange(st->cube ? s->face : 0, 1)];
-        id<MTLRenderCommandEncoder> e = util_pass(d, dt->mtl, t->level, dt->cube ? t->face : 0, 0, MTLClearColorMake(0, 0, 0, 0));
+        M4Render *e = util_pass(d, dt->mtl, t->level, dt->cube ? t->face : 0, 0, MTLClearColorMake(0, 0, 0, 0));
         int32_t drs[4] = {(int32_t)st_c(dt, dr[0]), (int32_t)st_c(dt, dr[1]), (int32_t)st_c(dt, dr[2]), (int32_t)st_c(dt, dr[3])};   // storage pixels
         util_quad(d, e, dt->f->alpha ? 'K' : 'O', 0, dt->f->mtl, sv, filter == 1 ? d->samp_pt : d->samp_lin,
                   sr, s->w, s->h, drs, (uint32_t)st_c(dt, t->w), (uint32_t)st_c(dt, t->h), nil, 0, NULL);
@@ -5065,7 +5843,7 @@ static uint32_t color_fill(Device *d, Surf *s, uint32_t rp, uint32_t color) {
     float c[4]; color4(color, c);
     if (!t->f->alpha) c[3] = 1.0f;
     int full = r[0] == 0 && r[1] == 0 && r[2] == (int32_t)s->w && r[3] == (int32_t)s->h;
-    id<MTLRenderCommandEncoder> e = util_pass(d, t->mtl, s->level, t->cube ? s->face : 0, full, MTLClearColorMake(c[0], c[1], c[2], c[3]));
+    M4Render *e = util_pass(d, t->mtl, s->level, t->cube ? s->face : 0, full, MTLClearColorMake(c[0], c[1], c[2], c[3]));
     if (!full) {
         UtilKey k; memset(&k, 0, sizeof k);
         k.tag = 'C'; k.mask = 1; k.samples = 1; k.fmt[0] = (uint16_t)t->f->mtl;
@@ -5173,7 +5951,7 @@ static void up_apply(Device *d) {
         if (!x) rt_fatal("[d3d9] out of GPU memory for a %ux%u render target stored at %lux%lu (MetalFX upscaling)",
                          t->w, t->h, (unsigned long)td.width, (unsigned long)td.height);
         t->mtl = x; t->view = nil; t->srgb = nil; t->rtsrgb = nil;
-        MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTL4RenderPassDescriptor *p = [MTL4RenderPassDescriptor new];
         if (t->f->kind) {
             p.depthAttachment.texture = x;
             p.depthAttachment.loadAction = MTLLoadActionClear; p.depthAttachment.clearDepth = 1.0;
@@ -5189,7 +5967,7 @@ static void up_apply(Device *d) {
             p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, t->f->alpha ? 0 : 1);
             p.colorAttachments[0].storeAction = MTLStoreActionStore;
         }
-        id<MTLRenderCommandEncoder> e = [d->cmd renderCommandEncoderWithDescriptor:p];
+        M4Render *e = [d->cmd renderCommandEncoderWithDescriptor:p];
         if (!e) rt_fatal("[d3d9] Metal did not create the clear encoder of a render target (MetalFX upscaling)");
         e.label = @"new storage (MetalFX upscaling)";
         [e endEncoding];
@@ -5429,12 +6207,12 @@ static uint32_t swap_present(Device *d, Swap *sw, uint32_t srp, uint32_t drp, ui
             drc[0] = (int32_t)((int64_t)q[0] * DW / cw); drc[1] = (int32_t)((int64_t)q[1] * DH / ch);
             drc[2] = (int32_t)((int64_t)q[2] * DW / cw); drc[3] = (int32_t)((int64_t)q[3] * DH / ch);
         }
-        MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTL4RenderPassDescriptor *p = [MTL4RenderPassDescriptor new];
         p.colorAttachments[0].texture = dt;
         p.colorAttachments[0].loadAction = MTLLoadActionClear;
         p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         p.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> e = [d->cmd renderCommandEncoderWithDescriptor:p];
+        M4Render *e = [d->cmd renderCommandEncoderWithDescriptor:p];
         if (!e) rt_fatal("[d3d9] Metal did not create the presentation encoder");
         int scaled = (sr[2] - sr[0]) != drc[2] - drc[0] || (sr[3] - sr[1]) != drc[3] - drc[1];
         // the gamma ramp applies in full-screen mode (D3D9 ignores it for windowed swap chains)
@@ -5555,8 +6333,9 @@ static uint32_t swap_present(Device *d, Swap *sw, uint32_t srp, uint32_t drp, ui
                (unsigned long long)d->stat_cc, d->stat_cc_ns / 1e6, d->stat_cc_max / 1e6, (unsigned long long)d->stat_pso,
                d->stat_pso_ns / 1e6, d->stat_pso_max / 1e6, d->stat_frame_max / 1e6, (unsigned long long)d->stat_long);
         if (rt_enh && rt_enh->aa >= 1)
-            rt_log("[d3d9]   MetalFX: %llu frames, %llu history resets, %llu frames with no camera motion vectors, %llu with the "
+            rt_log("[d3d9]   %s: %llu frames, %llu history resets, %llu frames with no camera motion vectors, %llu with the "
                    "motion of moving objects, %llu with a reactive mask, %llu generated frames",
+                   rt_enh->aa >= RT_ENH_AA_MTSR ? "MTSR" : "MetalFX",
                    (unsigned long long)d->stat_taa, (unsigned long long)d->stat_taa_reset, (unsigned long long)d->stat_taa_still,
                    (unsigned long long)d->stat_vel, (unsigned long long)d->stat_mask, (unsigned long long)d->stat_fg);
         d->stat_taa = d->stat_taa_reset = d->stat_taa_still = d->stat_fg = d->stat_vel = d->stat_mask = 0;
@@ -5889,6 +6668,7 @@ static id<MTLTexture> dummy_tex(Device *d, MTLTextureType type, int white) {
 }
 static id<MTLSamplerState> util_sampler(Device *d, int linear) {
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.supportArgumentBuffers = YES;   // bound through argument tables (mtl4.h)
     sd.minFilter = sd.magFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
     return [d->mtl newSamplerStateWithDescriptor:sd];
@@ -5909,9 +6689,11 @@ static int dev_init_metal(Device *d) {
     // cache waits for its compilation)
     d->mtl.shouldMaximizeConcurrentCompilation = YES;
     sl_start(d->mtl);
-    d->queue = [d->mtl newCommandQueueWithMaxCommandBufferCount:64];
+    // Metal 4 (mtl4.h): GPUs of the Metal 4 family
+    d->queue = [[M4Queue alloc] initWithDevice:d->mtl maxCommandBufferCount:64];
+    if (!d->queue) { rt_log("[d3d9] the GPU (%s) has no Metal 4 command queue (Metal 4 needs an Apple M1 or later)", d->mtl.name.UTF8String); return 0; }
     d->sy = calloc(1, sizeof *d->sy);
-    if (!d->queue || !d->sy) { rt_log("[d3d9] Metal command queue not created"); return 0; }
+    if (!d->sy) { rt_log("[d3d9] out of memory for the GPU completion state"); return 0; }
     pthread_mutex_init(&d->sy->mu, NULL);
     pthread_cond_init(&d->sy->cv, NULL);
     d->pso_cache = [NSMutableDictionary new]; d->dss_cache = [NSMutableDictionary new]; d->samp_cache = [NSMutableDictionary new];
@@ -6841,10 +7623,19 @@ static uint32_t create_shader(Device *d, uint32_t p, uint32_t out, int ps) {
         s->var = calloc(MAX_PVAR, sizeof *s->var);
         if (!s->var) { free(s->info.msl); free(s->tok); free(s); return E_OUTOFMEMORY_; }
         // shader model 2 and 3: the variant does not depend on the draw state, so the compilation of the usual
-        // form (no flat shading, no point sprites) starts now
+        // form (no flat shading, no point sprites) starts now. A material with baked lighting draws with the
+        // variant that filters its 2D lighting samplers bicubic (ps_fn: rt_enh, a 2D texture with a filtered
+        // magnification), so that variant is the one that compiles now; else the first draw of the material waits
+        // for its compilation (about 300 ms)
         if (((ver >> 8) & 0xFF) >= 2) {
+            uint16_t bic = 0;
+            if (rt_enh)
+                for (int i = 0; i < 16; i++)
+                    if ((s->enh_bicubic >> i & 1) && s->info.sampler_type[i] != 3 && s->info.sampler_type[i] != 4)
+                        bic |= (uint16_t)(1u << i);
             PVar *pv = &s->var[s->nvar++];
             memset(&pv->key, 0, sizeof pv->key);
+            pv->key.bicubic = bic;
             pv->ok = d3d9_translate_shader(s->tok, n, &pv->key, &pv->info);
             if (!pv->ok) rt_log("[d3d9] pixel shader %08x: %s", s->info.hash, pv->info.error);
             else {
@@ -6864,22 +7655,6 @@ static uint32_t create_shader(Device *d, uint32_t p, uint32_t out, int ps) {
                     !pv->info.writes_depth && (pv->info.color_mask & 1) && !strstr(pv->info.msl, "discard_fragment"))
                     pv->rfl = compile_fn(d, ps_entry(&pv->info, 0, 0, 0, 0, cr), "ps_main", "pixel shader with the material reflection",
                                          pv->info.hash, &pv->info);
-                // a material with baked lighting draws with the variant that filters its 2D lighting samplers bicubic
-                // (ps_fn: with a filtered magnification); its entry with the material reflection compiles now as well,
-                // else the first draw of the material waits for that compilation (about 220 ms)
-                uint16_t bic = 0;
-                for (int i = 0; i < 16; i++)
-                    if ((s->enh_bicubic >> i & 1) && (pv->info.samplers >> i & 1) && pv->info.sampler_type[i] != 3 && pv->info.sampler_type[i] != 4)
-                        bic |= (uint16_t)(1u << i);
-                if (pv->rfl && bic && s->nvar < MAX_PVAR) {
-                    PVar *pb = &s->var[s->nvar++];
-                    memset(&pb->key, 0, sizeof pb->key);
-                    pb->key.bicubic = bic;
-                    pb->ok = d3d9_translate_shader(s->tok, n, &pb->key, &pb->info);
-                    if (!pb->ok) rt_log("[d3d9] pixel shader %08x: %s", s->info.hash, pb->info.error);
-                    else pb->rfl = compile_fn(d, ps_entry(&pb->info, 0, 0, 0, 0, cr), "ps_main", "pixel shader with the material reflection",
-                                              pb->info.hash, &pb->info);
-                }
             }
         }
     } else s->fns = [NSMutableDictionary new];

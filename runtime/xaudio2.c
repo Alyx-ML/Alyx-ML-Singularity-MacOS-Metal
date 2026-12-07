@@ -193,7 +193,9 @@ struct Engine {
     int null_dev;
     AudioComponentInstance unit;
     uint32_t dev_ch;
-    float *ring; uint32_t ring_frames;   /* ring_frames: the queue limit of the audio thread */
+    float *ring; uint32_t ring_cap;      /* the queue of the device: ring_cap frames of storage */
+    uint32_t ring_frames;                /* the queue limit of the audio thread (audio thread; at most ring_cap) */
+    _Atomic uint32_t cb_frames;          /* the largest number of frames that the device asked for in one call */
     uint32_t io_frames;                  /* the I/O buffer of the device, in frames at e->rate */
     _Atomic uint64_t ring_w, ring_r;
     _Atomic uint32_t glitches;
@@ -855,10 +857,11 @@ static OSStatus out_cb(void *ref, AudioUnitRenderActionFlags *fl, const AudioTim
     uint64_t r = e->ring_r, w = e->ring_w;
     int under = 0;
     for (UInt32 i = 0; i < n; i++) {
-        if (r < w) { memcpy(o + (size_t)i * ch, e->ring + (r % e->ring_frames) * ch, sizeof(float) * ch); r++; }
+        if (r < w) { memcpy(o + (size_t)i * ch, e->ring + (r % e->ring_cap) * ch, sizeof(float) * ch); r++; }
         else { memset(o + (size_t)i * ch, 0, sizeof(float) * ch); under = 1; }
     }
     e->ring_r = r;
+    if (n > e->cb_frames) e->cb_frames = n;   /* only this callback writes it */
     if (under && e->running) e->glitches++;
     dispatch_semaphore_signal(e->space);
     return noErr;
@@ -914,9 +917,12 @@ static uint32_t device_open(Engine *e, const Dev *d, int index) {
     if (!device_io_frames(e)) { AudioUnitUninitialize(e->unit); goto fail; }
     uint32_t q = e->quantum, io = (e->io_frames + q - 1) / q * q;
     e->ring_frames = io + 2 * q > 3 * q ? io + 2 * q : 3 * q;
+    /* storage for 1 second (100 quanta), so that the queue limit can go up when the device changes (queue_follow) */
+    e->ring_cap = e->ring_frames > 100 * q ? e->ring_frames : 100 * q;
+    e->cb_frames = 0;
     rt_log("[xaudio2] output \"%s\": device buffer %u frames, queue %u frames (%.1f ms)", d->name, e->io_frames,
            e->ring_frames, 1000.0 * e->ring_frames / e->rate);
-    if (!(e->ring = calloc((size_t)e->ring_frames * e->dev_ch, sizeof(float)))) rt_fatal("[xaudio2] out of host memory");
+    if (!(e->ring = calloc((size_t)e->ring_cap * e->dev_ch, sizeof(float)))) rt_fatal("[xaudio2] out of host memory");
     if ((st = AudioOutputUnitStart(e->unit)) != noErr) {
         rt_log("[xaudio2] AudioOutputUnitStart failed (OSStatus %d)", (int)st);
         AudioUnitUninitialize(e->unit);
@@ -945,7 +951,7 @@ static void device_write(Engine *e) {
     float mat[MAXCH * MAXCH];
     default_matrix(mc, dc, mat);
     for (uint32_t i = 0; i < n; i++, e->ring_w++) {
-        float *o = e->ring + (e->ring_w % e->ring_frames) * dc;
+        float *o = e->ring + (e->ring_w % e->ring_cap) * dc;
         for (uint32_t d = 0; d < dc; d++) {
             float acc = 0;
             for (uint32_t s = 0; s < mc; s++) acc += m->bus[i * mc + s] * mat[d * mc + s];
@@ -954,11 +960,28 @@ static void device_write(Engine *e) {
     }
 }
 static void device_silence(Engine *e) {
-    for (uint32_t i = 0; i < e->quantum; i++, e->ring_w++) memset(e->ring + (e->ring_w % e->ring_frames) * e->dev_ch, 0, sizeof(float) * e->dev_ch);
+    for (uint32_t i = 0; i < e->quantum; i++, e->ring_w++) memset(e->ring + (e->ring_w % e->ring_cap) * e->dev_ch, 0, sizeof(float) * e->dev_ch);
 }
 
 /* ------------------------------------------------------------------ the audio thread */
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+/* The queue limit follows the device (audio thread). The default output unit goes to another device when the player
+ * selects another sound output in macOS, and that device can ask for more frames in one call than the device of the
+ * open. A limit below that number gives an underrun in each call. cb: the largest number of frames that the device
+ * asked for in one call. The limit goes up only (a smaller limit can give underruns), and not above the storage. */
+static void queue_follow(Engine *e, uint32_t cb) {
+    uint32_t q = e->quantum;
+    uint64_t want = ((uint64_t)cb + q - 1) / q * q + 2ull * q;
+    if (want <= e->ring_frames) return;
+    if (want > e->ring_cap) {
+        rt_log("[xaudio2] the output device asks for %u frames in one call; the queue holds at most %u frames", cb, e->ring_cap);
+        want = e->ring_cap;
+        if (want <= e->ring_frames) return;
+    }
+    rt_log("[xaudio2] the output device asks for %u frames in one call: queue limit %u -> %u frames (%.1f ms)", cb,
+           e->ring_frames, (uint32_t)want, 1000.0 * (double)want / e->rate);
+    e->ring_frames = (uint32_t)want;
+}
 static void *audio_main(void *arg) {
     Engine *e = arg;
     CPU *c = &rt_current()->cpu;
@@ -969,7 +992,10 @@ static void *audio_main(void *arg) {
     int qe = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     if (qe) rt_log("[xaudio2] cannot set the quality of service of the audio thread (error %d)", qe);
     uint32_t glitches_logged = 0; uint64_t glitch_log_ns = 0;
+    uint32_t cb_seen = 0;
     while (!e->quit) {
+        uint32_t cb = e->cb_frames;
+        if (cb != cb_seen) { cb_seen = cb; queue_follow(e, cb); }
         /* pace: the device keeps at most 3 quanta queued; the null device runs at real time */
         if (e->null_dev) {
             uint64_t due = t0 + passes * qns, t = now_ns();
@@ -1042,6 +1068,7 @@ static void audio_stop(Engine *e) {
     device_close(e);
     e->null_dev = 0;
     e->ring_w = e->ring_r = 0;
+    e->cb_frames = 0;
 }
 
 /* ------------------------------------------------------------------ voice methods */

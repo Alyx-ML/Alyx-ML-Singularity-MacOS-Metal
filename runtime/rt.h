@@ -11,6 +11,11 @@
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
 extern int rt_trace_imports;
+/* A headless run (SING_HEADLESS=1, main.m): no windows and no audio. */
+extern bool rt_headless;
+/* The first argument of the process that shows the message of a fatal error (rt_fatal); the second argument is the
+ * message. main.m shows it in an alert window and ends. */
+#define RT_FATAL_ARG "--fatal-message"
 
 /* ---------------------------------------------------------------- guest memory */
 #define PAGE 0x1000u
@@ -148,6 +153,11 @@ char *utf16_to_utf8(const uint16_t *s, size_t n);
 
 /* ---------------------------------------------------------------- loader */
 void rt_load_modules(const char *game_dir);
+/* The module files that are not in the game folder (the NVIDIA system files that install.sh puts into the folder of
+ * SING_PHYSX_DIR, else ~/Library/Application Support/SingularityMac/PhysX): the host path (empty when it does not fit
+ * into n bytes), the name and the SHA-256 value of file i (0, 1, ...). False: there is no file i. main.m checks these
+ * files before the game starts; the loader checks each module again when it maps it. */
+bool rt_system_file(size_t i, char *path, size_t n, const char **name, const char **sha256);
 const GModule *rt_module_by_name(const char *name);
 uint32_t rt_module_handle(const char *name);            /* guest HMODULE (image base) or 0 */
 uint32_t rt_module_export(uint32_t hmod, const char *name, uint32_t ordinal);

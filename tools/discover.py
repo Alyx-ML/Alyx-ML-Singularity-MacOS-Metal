@@ -95,8 +95,13 @@ class Discovery:
             if jt is None:
                 self.log("0x%x: negative-index jump table without a recovered guard" % i.address)
             return jt
+        jt = self.sub_table(i, seen)
+        if jt is not None:
+            return jt
         ta = m.disp & 0xFFFFFFFF
         limit = None
+        mask = None
+        written = False
         # guard: cmp idx, N ; ja default (within the few preceding instructions)
         for p in reversed(prev[-8:]):
             if p.mnemonic == "cmp" and len(p.operands) == 2 and p.operands[0].type == X.X86_OP_REG \
@@ -105,6 +110,22 @@ class Discovery:
                 break
             if p.mnemonic == "movzx" and p.operands[0].type == X.X86_OP_REG and p.operands[0].reg == m.index:
                 break  # two-level table: the byte index table bounds it; stop at the first non-reloc slot
+            # guard: and idx, 2^k - 1 with no later write of idx (MSVC memcpy "CopyLeadUp": and eax, 3 after a test
+            # that makes the index nonzero, so the slot of index 0 can be code)
+            if not written and mask is None and p.mnemonic == "and" and len(p.operands) == 2 \
+                    and p.operands[0].type == X.X86_OP_REG and p.operands[1].type == X.X86_OP_IMM \
+                    and p.operands[0].reg == m.index:
+                v = p.operands[1].imm & 0xFFFFFFFF
+                if v < 256 and v & (v + 1) == 0:
+                    mask = v
+            if p.mnemonic not in ("cmp", "test") and len(p.operands) >= 1 and p.operands[0].type == X.X86_OP_REG \
+                    and p.operands[0].reg == m.index:
+                written = True
+        # a cmp guard bounds the table by itself; an and guard alone gives the table of its indexes
+        if limit is None and mask is not None:
+            jt = self.mask_table(ta, mask, m.index)
+            if jt is not None:
+                return jt
         tgts = []
         a = ta
         while (limit is None or len(tgts) < limit) and a in self.img.reloc_slots and len(tgts) < 65536:
@@ -116,6 +137,59 @@ class Discovery:
         if not tgts:
             return None
         return ta, tgts, m.index, 0
+
+    def mask_table(self, ta, mask, index):
+        """The table of jmp dword ptr [idx*4 + ta] after and idx, mask: indexes 0..mask. The first slots can be code
+        (indexes that the code before the and excludes); from the first relocated code pointer to index mask every slot
+        must be one. Returns (address of the first slot, targets, index register, index of the first slot) or None."""
+        first = 0
+        while first <= mask and not (ta + 4 * first in self.img.reloc_slots and self.img.is_code(self.img.u32(ta + 4 * first))):
+            first += 1
+        if first > mask:
+            return None
+        tgts = []
+        for k in range(first, mask + 1):
+            a = ta + 4 * k
+            if a not in self.img.reloc_slots or not self.img.is_code(self.img.u32(a)):
+                return None
+            tgts.append(self.img.u32(a))
+        return (ta + 4 * first) & 0xFFFFFFFF, tgts, index, first
+
+    def sub_table(self, i, seen):
+        """sub idx, K ; jb L ... L: jmp dword ptr [idx*4 + disp] (MSVC memcpy "ByteCopyUp", fewer than 4 bytes to a
+        destination that is not 4-byte aligned): the jb is taken when idx was below K, so at the jmp idx is -K..-1 and
+        the table is the K relocated slots that end at disp. Only when such jb instructions are the only known ways to
+        the jmp (the instruction before it ends the flow). Returns (address of the first slot, targets, index register,
+        index of the first slot) or None."""
+        m = i.operands[0].mem
+        by_end = {x.address + x.size: x for x in seen.values() if x is not None}
+        fall = by_end.get(i.address)
+        if fall is None or not is_end(fall.mnemonic):
+            return None
+        k = None
+        for j in seen.values():
+            if j is None or not j.group(cs.CS_GRP_JUMP) or j.operands[0].type != X.X86_OP_IMM \
+                    or (j.operands[0].imm & 0xFFFFFFFF) != i.address:
+                continue
+            p = by_end.get(j.address)
+            if j.mnemonic != "jb" or p is None or p.mnemonic != "sub" or len(p.operands) != 2 \
+                    or p.operands[0].type != X.X86_OP_REG or p.operands[1].type != X.X86_OP_IMM \
+                    or p.operands[0].reg != m.index:
+                return None
+            n = p.operands[1].imm & 0xFFFFFFFF
+            if not 1 <= n <= 256 or (k is not None and k != n):
+                return None
+            k = n
+        if k is None:
+            return None
+        ta = (m.disp - 4 * k) & 0xFFFFFFFF
+        tgts = []
+        for s in range(k):
+            a = ta + 4 * s
+            if a not in self.img.reloc_slots or not self.img.is_code(self.img.u32(a)):
+                return None
+            tgts.append(self.img.u32(a))
+        return ta, tgts, m.index, -k
 
     def walk(self, entry, funcs_known, on_insn=None):
         """Decode the body of the function at entry. Returns (instructions sorted, call targets,

@@ -1,6 +1,6 @@
 // Enhancement settings that the runtime applies on top of the game (anisotropic filtering, ambient occlusion,
 // MetalFX temporal anti-aliasing, tone mapping, HDR output and its calibration, contact shadows, bloom, reduced
-// banding, sharp shadows; and settings that the game project applies: gamepad input, intro videos, subtitle size).
+// banding, sharp shadows; and settings that the game project applies: intro videos).
 //
 // The game project owns the settings: it allocates RtEnh (in guest memory when controls of the game's own menus
 // write the fields directly; else in host memory, with rt_enh_sync) and sets rt_enh before the first frame. While rt_enh is NULL the runtime
@@ -16,23 +16,25 @@ typedef struct RtEnh {
     int32_t hdr;       // 0: SDR output; 1: extended dynamic range (EDR) output
     int32_t contact;   // 0: off; 1: Bend screen-space contact shadows; 2: also ray-traced shadows of the game's point and
                        // spot light passes (hardware ray tracing: d3d9_enh_hw_raytracing)
-    int32_t pad;       // 0: off; 1: SDL3 gamepad input
+    int32_t pad;       // not used by this project (in other game projects: 1 is SDL3 gamepad input). The value is 0.
     int32_t skip_intro; // 0: the game's intro videos; 1: the game starts at the main menu (read by the game project)
     int32_t bloom;     // 0: off; 1..3: dual Kawase bloom of the scene, intensity low, medium, high
     int32_t banding;   // 0: off; 1: 32-bit color render targets created from now on keep 16 bits per channel, and the
                        //    presented image is dithered to 8 bits
     int32_t shadows;   // 0: off; 1: the shadow targets of d3d9_enh_shadow_target created from now on are larger and keep
                        //    8 bits per channel
-    int32_t sub_scale; // game project: the size of the subtitles (0 = the game's size; the game project gives the steps)
+    int32_t sub_scale; // not used by this project (in other game projects: the size of the subtitles). The value is 0.
     int32_t hdr_peak;  // HDR output: the peak brightness, an index into RT_ENH_HDR_PEAK_NITS
     int32_t hdr_paper; // HDR output: paper white (the white of the game's image and UI), an index into RT_ENH_HDR_PAPER_NITS
     int32_t hdr_test;  // game project: 1 while the HDR calibration menu is on the screen; the presented image then has
                        //    the calibration test image (only with HDR output)
     int32_t aa;        // 0: off; 1: MetalFX temporal anti-aliasing of the scene at the native size; 2..4: MetalFX
-                       //    temporal upscaling, quality, balanced, performance (RT_ENH_AA_SCALE). Only with
+                       //    temporal upscaling, quality, balanced, performance (RT_ENH_AA_SCALE); 5..8: the same with
+                       //    MTSR (third_party/mtsr, d3d9_mtsr.h) instead of MetalFX (RT_ENH_AA_MTSR). Only with
                        //    d3d9_enh_scene_target and d3d9_enh_camera_vs. The render size applies to render targets
                        //    created from now on.
-    int32_t sharpen;   // 0: off; 1..3: contrast-adaptive sharpening of the MetalFX output, low, medium, high
+    int32_t sharpen;   // 0: off; 1..3: sharpening of the output, low, medium, high: contrast-adaptive sharpening of
+                       //    the MetalFX output; the sharpening of MTSR (third_party/mtsr) with MTSR
     int32_t fg;        // 0: off; 1: MetalFX frame generation (macOS 26 or later; with aa >= 1)
     int32_t gi;        // 0: off; 1..3: screen-space global illumination (one bounce of the light of the scene image),
                        //    quality low, medium, high; 4: ray-traced global illumination (hardware ray tracing against
@@ -44,9 +46,14 @@ typedef struct RtEnh {
 } RtEnh;
 // The render size of aa as a fraction of the output size (num / den on each axis), and the number of jitter phases
 // (ceil(8 x scale x scale), the Apple recommendation)
-#define RT_ENH_AA_SCALE_NUM {1, 1, 2, 10, 1}
-#define RT_ENH_AA_SCALE_DEN {1, 1, 3, 17, 2}
-#define RT_ENH_AA_MODES 5
+#define RT_ENH_AA_SCALE_NUM {1, 1, 2, 10, 1, 1, 2, 10, 1}
+#define RT_ENH_AA_SCALE_DEN {1, 1, 3, 17, 2, 1, 3, 17, 2}
+#define RT_ENH_AA_MODES 9
+// the first aa mode of MTSR (aa - RT_ENH_AA_MTSR + 1: the MetalFX mode of the same render size)
+#define RT_ENH_AA_MTSR 5
+// the temporal upscaler of aa >= 1 (d3d9_enh_taa)
+enum { RT_ENH_TAA_METALFX, RT_ENH_TAA_MTSR };
+#define RT_ENH_TAA_OF(aa) ((aa) >= RT_ENH_AA_MTSR ? RT_ENH_TAA_MTSR : RT_ENH_TAA_METALFX)
 
 // The values of hdr_peak in nits (cd/m2); 0 is automatic: the peak is the current EDR headroom of the screen (all the
 // range that macOS gives at the current display brightness). macOS gives the brightness of the screen only as EDR
@@ -140,6 +147,7 @@ int d3d9_enh_hw_raytracing(void);
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
+#import "mtl4.h"
 // d3d9_enhance.m, called by d3d9_metal.m.
 // The scene of one frame: the camera (Direct3D 9 row-vector matrices, clip = position * view * proj) and the light
 // of the contact shadows (homogeneous world position, w = 1, or the world direction to the light, w = 0). frame: the
@@ -172,21 +180,28 @@ typedef struct EnhScene {
 // (quality gi 1..3, 0 = off) and screen-space reflections (quality ssr 1..3, 0 = off) of the scene: compute passes on
 // cb that read depth (and color for gi and ssr), then a render pass that changes color in place. Returns 1 when color
 // was changed.
-int d3d9_enh_scene(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, id<MTLTexture> depth,
+int d3d9_enh_scene(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, id<MTLTexture> depth,
                    const EnhScene *s, int ao, int contact, int gi, int ssr);
 // Dual Kawase bloom (level 1..3, 0 = off) of the scene in color: render passes on cb that add the bloom to the RGB
 // channels of color in place (alpha does not change). lin: 0 color is sRGB-encoded SDR; 1 color is linear HDR.
 // Returns 1 when color was changed.
-int d3d9_enh_bloom(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, int level, int lin);
-// Temporal anti-aliasing and upscaling (MetalFX). The functions return 1 when they did their work.
+int d3d9_enh_bloom(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, int level, int lin);
+// Temporal anti-aliasing and upscaling (MetalFX or MTSR: RT_ENH_TAA_OF of the aa mode). The functions return 1
+// when they did their work.
 // d3d9_enh_taa_jitter: the sub-pixel jitter of a frame in input pixels (-0.5 .. 0.5; x right, y down), from a sequence
-//   of `phases` offsets.
-// d3d9_enh_taa_available: 1 when the GPU has MetalFX temporal scaling (the log tells when not).
+//   of `phases` offsets (MetalFX), or from the sequence of MTSR for the render width and the display width (MTSR aa
+//   modes: d3d9_mtsr_jitter; -0.25 .. 0.25 at the native size).
+// d3d9_enh_taa_available: 1 when the GPU has the temporal scaling of the aa mode: MetalFX, or a Metal 4 compiler for
+//   MTSR (the log tells when not).
 // d3d9_enh_taa_motion: the motion vectors and the depth of the scene from its depth buffer. r: the row-major matrix
 //   inverse(M) * M_prev of the camera (clip = position * M), or NULL when there is no previous camera (motion 0).
 //   hx, hy: the Direct3D half-pixel offset in clip space (1 / the Direct3D width and height of depth). fore != 0: the
-//   pixels of depth below 1.0 get the motion 0 and their depth (the foreground, drawn after a clear of the scene depth
-//   buffer); hx, hy are then not used.
+//   pixels of depth below 1.0 get the motion 0 and the depth hx x depth + hy, clamped to 0 .. 1 (the foreground,
+//   drawn after a clear of the scene depth buffer with its own projection: hx, hy map its Direct3D depth to the depth
+//   of the scene camera. For the projections P (foreground) and S (scene), depth = P22 + P32 / distance, so
+//   hx = S32 / P32 and hy = S22 - P22 x hx; 1 and 0 keep the depth).
+// d3d9_enh_taa_motion_target: the motion vectors that d3d9_enh_taa_motion wrote (RG16Float, the size of its depth;
+//   nil before the first call). The foreground draws its own motion into it after d3d9_enh_taa_motion with fore != 0.
 // d3d9_enh_taa_velocity: the motion of moving objects from the velocity buffer of the game (Unreal Engine 3: 0 where
 //   no moving object is; else 0.5 + 0.5 x (clip.xy - previous clip.xy) x scale) replaces the motion vectors.
 // d3d9_enh_obj_motion: before d3d9_enh_taa_velocity of frame `frame` (the motion vectors then hold the motion of the
@@ -196,22 +211,25 @@ int d3d9_enh_bloom(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> co
 // d3d9_enh_taa_reactive_available: 1 when MetalFX takes a reactive mask (macOS 14.4 or later).
 // d3d9_enh_taa_reactive_pre: a copy of the scene before the effects; d3d9_enh_taa_reactive: the reactive mask from the
 //   change of the scene since that copy (the effects: particles, smoke, glass).
-// d3d9_enh_taa: MetalFX accumulates color (the jitter jx, jy of the frame; reset: no history; phases: the length of
+// d3d9_enh_taa: the upscaler `engine` (RT_ENH_TAA_METALFX or _MTSR; zn, zf: the near and far plane of the
+//   scene camera, for MTSR) accumulates
+//   color (the jitter jx, jy of the frame; reset: no history; phases: the length of
 //   the jitter sequence, for the log; mask: use the reactive mask of this frame). The output has the size ow x oh: at
-//   the size of color, the output (with contrast-adaptive sharpening of strength sharp, 0 .. 1) replaces the RGB
-//   channels of color and *out is color; at a larger size (upscaling), *out is a texture of that size with the alpha
-//   channel of color (nearest sample). *out is valid until the next call.
-void d3d9_enh_taa_jitter(uint32_t frame, uint32_t phases, float *jx, float *jy);
+//   the size of color, the output (sharpened with strength sharp, 0 .. 1: by MTSR, else by contrast-adaptive
+//   sharpening) replaces the RGB channels of color and *out is color; at a larger size (upscaling), *out is a texture
+//   of that size with the alpha channel of color (nearest sample). *out is valid until the next call.
+void d3d9_enh_taa_jitter(uint32_t frame, uint32_t phases, uint32_t render_w, uint32_t display_w, float *jx, float *jy);
 int d3d9_enh_taa_available(id<MTLDevice> dev);
-int d3d9_enh_taa_motion(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> depth, const float *r, int fore,
+int d3d9_enh_taa_motion(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> depth, const float *r, int fore,
                         float hx, float hy);
-int d3d9_enh_taa_velocity(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> vel, float scale_x, float scale_y);
-int d3d9_enh_obj_motion(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> vel, float scale_x, float scale_y, uint32_t frame);
+id<MTLTexture> d3d9_enh_taa_motion_target(void);
+int d3d9_enh_taa_velocity(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> vel, float scale_x, float scale_y);
+int d3d9_enh_obj_motion(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> vel, float scale_x, float scale_y, uint32_t frame);
 int d3d9_enh_taa_reactive_available(id<MTLDevice> dev);
-int d3d9_enh_taa_reactive_pre(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> scene);
-int d3d9_enh_taa_reactive(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> scene);
-int d3d9_enh_taa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, NSUInteger ow, NSUInteger oh, float jx, float jy,
-                 int reset, int phases, float sharp, int mask, id<MTLTexture> __strong *out);
+int d3d9_enh_taa_reactive_pre(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> scene);
+int d3d9_enh_taa_reactive(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> scene);
+int d3d9_enh_taa(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, NSUInteger ow, NSUInteger oh, float jx, float jy,
+                 int reset, int phases, float sharp, int mask, int engine, float zn, float zf, id<MTLTexture> __strong *out);
 // Frame generation (MetalFX frame interpolation, macOS 26 or later): a frame between the previous frame and this frame,
 // from color (this frame before its UI draws), prev (the color of the previous call), ui (this frame with its UI) and
 // the motion vectors and depth of the last d3d9_enh_taa. *out is valid until the next call. Returns 1 when *out is set.
@@ -224,6 +242,6 @@ typedef struct {
     float view[16], proj[16];   // the view and projection matrices of the camera (row-major, clip = position * view * proj)
     int reset;         // 1: the previous call was not for the previous frame
 } EnhFG;
-int d3d9_enh_fg(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, id<MTLTexture> prev, id<MTLTexture> ui,
+int d3d9_enh_fg(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, id<MTLTexture> prev, id<MTLTexture> ui,
                 const EnhFG *p, id<MTLTexture> __strong *out);
 #endif

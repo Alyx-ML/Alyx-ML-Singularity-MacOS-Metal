@@ -13,6 +13,8 @@
 *.cab
 *.o
 *.a
+# MTSR (third_party/mtsr) is not game code: the build links its library, so the library is in git.
+!/third_party/mtsr/libMTSR.a
 *.pkl
 *.pickle
 *.log

@@ -61,10 +61,11 @@ typedef struct {
     int paper;    /* index into RT_ENH_HDR_PAPER_NITS */
     int fov;      /* degrees, FOV_MIN .. FOV_MAX in steps of FOV_STEP */
     int intro;    /* 0 the intro videos play, 1 skip them */
-    int aa;       /* 0 off, 1 MetalFX at the native size, 2..4 MetalFX upscaling quality, balanced, performance */
+    int aa;       /* 0 off, 1 MetalFX at the native size, 2..4 MetalFX upscaling quality, balanced, performance,
+                     5..8 the same with MTSR in place of MetalFX */
     int sharpen;  /* 0 off, 1..3 low, medium, high */
     int fg;       /* 0 off, 1 MetalFX frame generation */
-    int gi;       /* 0 off, 1..3 screen-space global illumination low, medium, high */
+    int gi;       /* 0 off, 1..3 screen-space global illumination low, medium, high, 4 ray traced */
     int ssr;      /* 0 off, 1..3 screen-space reflections low, medium, high, 4 ray traced */
     int fps;      /* index into RT_ENH_FPS_LIMIT */
 } Settings;
@@ -231,7 +232,8 @@ int sing_enh_skip_intro(void) {
 static const char *const lvl4[] = {"Off", "Low", "Medium", "High"};
 static const char *const ao_names[] = {"Off", "Low", "Medium", "High", "Ray Traced"};
 static const char *const contact_names[] = {"Off", "On", "Ray Traced"};
-static const char *const aa_names[aa_hi + 1] = {"Off", "MetalFX", "MetalFX Quality", "MetalFX Balanced", "MetalFX Performance"};
+static const char *const aa_names[aa_hi + 1] = {"Off", "MetalFX", "MetalFX Quality", "MetalFX Balanced", "MetalFX Performance",
+                                                "MTSR", "MTSR Quality", "MTSR Balanced", "MTSR Performance"};
 /* the reply for key k with the current settings: selected state, then the label */
 static void reply_of(size_t k, char *out, size_t n) {
     static const int peaks[RT_ENH_HDR_PEAKS] = RT_ENH_HDR_PEAK_NITS, papers[RT_ENH_HDR_PAPERS] = RT_ENH_HDR_PAPER_NITS;

@@ -54,11 +54,13 @@ done
 step "Checking this Mac"
 [ "$(uname -m)" = "arm64" ] || fail "this port needs a Mac with Apple silicon (arm64). This Mac is $(uname -m)."
 MACOS="$(sw_vers -productVersion)"
-[ "${MACOS%%.*}" -ge 14 ] || fail "this port needs macOS 14 or later. This Mac has macOS $MACOS."
+[ "${MACOS%%.*}" -ge 26 ] || fail "this port needs macOS 26 or later (it renders with Metal 4). This Mac has macOS $MACOS."
 if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find clang >/dev/null 2>&1; then
     xcode-select --install >/dev/null 2>&1 || true
     fail "the Xcode Command Line Tools are not installed. Complete the installer window that opened, then run this script again."
 fi
+SDK="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)"
+[ "${SDK%%.*}" -ge 26 ] 2>/dev/null || fail "the build needs the macOS 26 SDK (Metal 4), and the Command Line Tools have the SDK ${SDK:-(none)}. Update them in System Settings > General > Software Update, then run this script again."
 for tool in clang make python3 shasum curl codesign; do
     command -v "$tool" >/dev/null 2>&1 || fail "the command '$tool' was not found. Install the Xcode Command Line Tools (xcode-select --install)."
 done

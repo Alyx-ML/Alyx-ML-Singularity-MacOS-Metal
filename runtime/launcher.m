@@ -55,9 +55,10 @@ typedef struct setting_text {
 } setting_text;
 
 static const setting_text graphics_rows[] = {
-    {S_aa, "Anti-Aliasing", "MetalFX smooths jagged edges. Quality, Balanced and Performance render fewer pixels and upscale.",
-     NAMES, {"Off", "MetalFX", "MetalFX Quality", "MetalFX Balanced", "MetalFX Performance"}},
-    {S_sharpen, "Sharpening", "Sharpens the MetalFX image.", NAMES, {"Off", "Low", "Medium", "High"}},
+    {S_aa, "Anti-Aliasing", "MetalFX or MTSR smooths jagged edges. Quality, Balanced and Performance render fewer pixels and upscale.",
+     NAMES, {"Off", "MetalFX", "MetalFX Quality", "MetalFX Balanced", "MetalFX Performance",
+             "MTSR", "MTSR Quality", "MTSR Balanced", "MTSR Performance"}},
+    {S_sharpen, "Sharpening", "Sharpens the MetalFX or MTSR image.", NAMES, {"Off", "Low", "Medium", "High"}},
     {S_fg, "Frame Generation", "MetalFX makes one more frame between two frames. It needs macOS 26.", NAMES, {"Off", "On"}},
     {S_ao, "Ambient Occlusion", "Darker corners and contact areas. Ray Traced uses the scene geometry.", NAMES,
      {"Off", "Low", "Medium", "High", "Ray Traced"}},
