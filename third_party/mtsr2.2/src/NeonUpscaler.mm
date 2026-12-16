@@ -672,7 +672,7 @@ bool Upscaler::init(id<MTLDevice> device, id<MTL4Compiler> compiler, const Confi
     lib = [device newLibraryWithData:libData error:&err];
 #else
     MTLCompileOptions* opts = [MTLCompileOptions new];
-    opts.languageVersion = MTLLanguageVersion4_0;
+    opts.languageVersion = MTLLanguageVersion4_1;
     opts.mathMode        = MTLMathModeFast;
     lib = [device newLibraryWithSource:[NSString stringWithUTF8String:kNeonShaderSource] options:opts error:&err];
 #endif

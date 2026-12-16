@@ -16,7 +16,7 @@ GEN     := build/gen
 OVERRIDE := build/Override
 OBJ     := build/obj
 CC      := clang
-ARCH    := -arch arm64 -mmacosx-version-min=26.0
+ARCH    := -arch arm64 -mmacosx-version-min=27.0
 
 GEN_CFLAGS := $(ARCH) -O2 -std=gnu11 -ffp-contract=off -fno-math-errno -Iruntime -Wall \
               -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
@@ -94,7 +94,7 @@ $(OBJ)/rt/d3d9_mtsr.o: RT_CXXFLAGS += -I$(MTSR_DIR)/include
 # clang also supports in C++23).
 mtsr:
 	@mkdir -p $(MTSR_OBJ)
-	xcrun -sdk macosx metal -std=metal4.0 -ffast-math -Werror -mmacosx-version-min=26.0 -c $(MTSR_DIR)/src/NeonUpscaler.metal -o $(MTSR_OBJ)/NeonUpscaler.air
+	xcrun -sdk macosx metal -std=metal4.1 -ffast-math -Werror -mmacosx-version-min=27.0 -c $(MTSR_DIR)/src/NeonUpscaler.metal -o $(MTSR_OBJ)/NeonUpscaler.air
 	xcrun -sdk macosx metallib $(MTSR_OBJ)/NeonUpscaler.air -o $(MTSR_OBJ)/NeonUpscaler.metallib
 	$(CXX) $(ARCH) -std=c++23 -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-c23-extensions \
 	       -DNEON_METALLIB_FILE='"$(CURDIR)/$(MTSR_OBJ)/NeonUpscaler.metallib"' -c $(MTSR_DIR)/src/NeonUpscaler.mm -o $(MTSR_OBJ)/NeonUpscaler.o
