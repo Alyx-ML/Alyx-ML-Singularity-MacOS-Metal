@@ -2718,7 +2718,7 @@ static float halton(uint32_t i, uint32_t b) {
     return r;
 }
 void d3d9_enh_taa_jitter(uint32_t frame, uint32_t phases, uint32_t render_w, uint32_t display_w, float *jx, float *jy) {
-    // MTSR: its own sequence (its range is smaller at the native size)
+    // MTSR2.2: its own sequence (d3d9_mtsr_jitter)
     if (rt_enh && RT_ENH_TAA_OF(rt_enh->aa) == RT_ENH_TAA_MTSR) { d3d9_mtsr_jitter(frame, render_w, display_w, jx, jy); return; }
     if (!phases) rt_fatal("[d3d9] d3d9_enh_taa_jitter: 0 phases");
     uint32_t i = frame % phases + 1;

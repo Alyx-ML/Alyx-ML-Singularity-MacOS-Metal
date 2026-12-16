@@ -126,7 +126,7 @@ Anti-Aliasing:
 
 - **MetalFX** renders at the size of the display and smooths the edges.
 - **MetalFX Quality**, **MetalFX Balanced** and **MetalFX Performance** render at 67 %, 59 % and 50 % of the width and height of the display. MetalFX then upscales the image to the size of the display.
-- **MTSR**, **MTSR Quality**, **MTSR Balanced** and **MTSR Performance** use the same render sizes, with the MTSR temporal upscaler instead of MetalFX. MTSR is experimental. The first frame after you select an MTSR value takes longer, because MTSR compiles its shaders then.
+- **MTSR**, **MTSR Quality**, **MTSR Balanced** and **MTSR Performance** use the same render sizes, with the MTSR2.2 temporal upscaler instead of MetalFX. MTSR2.2 is experimental. The first frame after you select an MTSR value takes longer, because MTSR2.2 compiles its pipeline states then.
 - A change of the value on the Enhancements page applies at the next frame.
 
 Sharpening sharpens the MetalFX or MTSR image. It has an effect only when Anti-Aliasing is not Off.
@@ -191,7 +191,7 @@ The app writes no log files. The installer does not change saved games or settin
 | `install.sh` | The installer. It checks the game, gets the build tools, translates the game code, builds the app and installs it. |
 | `runtime/` | The Windows runtime for macOS (Win32, Direct3D 9 to Metal, XAudio2 to Core Audio, input), the launcher window and the enhancements. |
 | `tools/` | The translator (x86 to C) and the tool that adds the Enhancements page to the Video options menu of the game, and the Enhancements item to the main menu and the pause menu. |
-| `third_party/mtsr/` | The MTSR temporal upscaler: its library, its header file and its compiled Metal shaders. The values **MTSR** of the Anti-Aliasing setting use it. |
+| `third_party/mtsr2.2/` | The MTSR2.2 temporal upscaler (NeonUpscaler): its source files (`include/`, `src/`) and its library (`libNeonUpscaler.a`), which holds its compiled Metal shaders. The values **MTSR** of the Anti-Aliasing setting use it. `make mtsr` makes the library again from the source files. This needs the Metal compiler of Xcode. |
 | `tests/` | The automated tests of the runtime and of the translator (`make test`). They need no game files. |
 | `hooks.txt` | The calls from the translated code into the runtime (for example, the field of view). |
 | `release/` | The app of the GitHub release: it asks for your game folder, runs `install.sh` with it, then opens the launcher window. It has no game code (`make release`). |

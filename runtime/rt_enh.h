@@ -30,11 +30,11 @@ typedef struct RtEnh {
                        //    the calibration test image (only with HDR output)
     int32_t aa;        // 0: off; 1: MetalFX temporal anti-aliasing of the scene at the native size; 2..4: MetalFX
                        //    temporal upscaling, quality, balanced, performance (RT_ENH_AA_SCALE); 5..8: the same with
-                       //    MTSR (third_party/mtsr, d3d9_mtsr.h) instead of MetalFX (RT_ENH_AA_MTSR). Only with
+                       //    MTSR2.2 (third_party/mtsr2.2, d3d9_mtsr.h) instead of MetalFX (RT_ENH_AA_MTSR). Only with
                        //    d3d9_enh_scene_target and d3d9_enh_camera_vs. The render size applies to render targets
                        //    created from now on.
     int32_t sharpen;   // 0: off; 1..3: sharpening of the output, low, medium, high: contrast-adaptive sharpening of
-                       //    the MetalFX output; the sharpening of MTSR (third_party/mtsr) with MTSR
+                       //    the MetalFX output; the sharpening of MTSR2.2 (third_party/mtsr2.2) with MTSR
     int32_t fg;        // 0: off; 1: MetalFX frame generation (macOS 26 or later; with aa >= 1)
     int32_t gi;        // 0: off; 1..3: screen-space global illumination (one bounce of the light of the scene image),
                        //    quality low, medium, high; 4: ray-traced global illumination (hardware ray tracing against
@@ -190,7 +190,7 @@ int d3d9_enh_bloom(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, int level
 // when they did their work.
 // d3d9_enh_taa_jitter: the sub-pixel jitter of a frame in input pixels (-0.5 .. 0.5; x right, y down), from a sequence
 //   of `phases` offsets (MetalFX), or from the sequence of MTSR for the render width and the display width (MTSR aa
-//   modes: d3d9_mtsr_jitter; -0.25 .. 0.25 at the native size).
+//   modes: d3d9_mtsr_jitter, MTSR2.2).
 // d3d9_enh_taa_available: 1 when the GPU has the temporal scaling of the aa mode: MetalFX, or a Metal 4 compiler for
 //   MTSR (the log tells when not).
 // d3d9_enh_taa_motion: the motion vectors and the depth of the scene from its depth buffer. r: the row-major matrix

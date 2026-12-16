@@ -23,7 +23,7 @@ GEN_CFLAGS := $(ARCH) -O2 -std=gnu11 -ffp-contract=off -fno-math-errno -Iruntime
 RT_CFLAGS  := $(ARCH) -O2 -g -std=gnu11 -ffp-contract=off -Iruntime -Wall -Wextra -Wno-unused-parameter \
               -Wno-sign-compare -Wno-missing-field-initializers
 RT_OBJCFLAGS := $(RT_CFLAGS) -fobjc-arc
-# MTSR (third_party/mtsr): C++23 and Objective-C++ (d3d9_mtsr.mm)
+# MTSR2.2 (third_party/mtsr2.2): C++23 and Objective-C++ (d3d9_mtsr.mm)
 CXX     := clang++
 RT_CXXFLAGS := $(ARCH) -O2 -g -std=c++23 -Iruntime -Wall -Wextra \
                -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
@@ -81,11 +81,27 @@ $(OBJ)/rt/%.o: runtime/%.mm runtime/*.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(RT_CXXFLAGS) -fobjc-arc -c $< -o $@
 
-# MTSR (third_party/mtsr): libMTSR.a holds its code; the app has its shaders in Contents/Resources/MTSR.metallib
-MTSR_LIB := third_party/mtsr/libMTSR.a
-MTSR_METALLIB := third_party/mtsr/MTSR.metallib
-$(OBJ)/rt/d3d9_mtsr.o: third_party/mtsr/MTSR.h
-$(OBJ)/rt/d3d9_mtsr.o: RT_CXXFLAGS += -Ithird_party/mtsr
+# MTSR2.2 (third_party/mtsr2.2, NeonUpscaler): libNeonUpscaler.a holds its code and its compiled Metal shaders, so the
+# app needs no metallib file. The library is in git, because the Macs of the players may not have the Metal compiler.
+# "make mtsr" makes the library again from the source files in third_party/mtsr2.2/src (it needs the Metal compiler of
+# Xcode). The build of the game does not depend on the source files, so a checkout never starts the Metal compiler.
+MTSR_DIR := third_party/mtsr2.2
+MTSR_LIB := $(MTSR_DIR)/libNeonUpscaler.a
+MTSR_OBJ := $(OBJ)/mtsr2.2
+$(OBJ)/rt/d3d9_mtsr.o: $(MTSR_DIR)/include/NeonUpscaler.h
+$(OBJ)/rt/d3d9_mtsr.o: RT_CXXFLAGS += -I$(MTSR_DIR)/include
+# The flags of build.sh of MTSR2.2. -Wno-c23-extensions: NeonUpscaler.mm uses #embed for the shaders (a C23 feature that
+# clang also supports in C++23).
+mtsr:
+	@mkdir -p $(MTSR_OBJ)
+	xcrun -sdk macosx metal -std=metal4.0 -ffast-math -Werror -mmacosx-version-min=26.0 -c $(MTSR_DIR)/src/NeonUpscaler.metal -o $(MTSR_OBJ)/NeonUpscaler.air
+	xcrun -sdk macosx metallib $(MTSR_OBJ)/NeonUpscaler.air -o $(MTSR_OBJ)/NeonUpscaler.metallib
+	$(CXX) $(ARCH) -std=c++23 -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-c23-extensions \
+	       -DNEON_METALLIB_FILE='"$(CURDIR)/$(MTSR_OBJ)/NeonUpscaler.metallib"' -c $(MTSR_DIR)/src/NeonUpscaler.mm -o $(MTSR_OBJ)/NeonUpscaler.o
+	rm -f $(MTSR_LIB)
+	ar rcs $(MTSR_LIB) $(MTSR_OBJ)/NeonUpscaler.o
+
+.PHONY: mtsr
 
 build/libgame.a: $(GEN_OBJ)
 	@rm -f $@
@@ -119,7 +135,7 @@ genobj: $(GEN_OBJ)
 APP := build/Singularity.app
 GAME_ICON := $(GAME)/goggame-1207659239.ico
 GAME_SPLASH := $(GAME)/RvGame/Splash/PC/Splash.bmp
-app: build/Singularity runtime/Info.plist $(OVERRIDE)/RvGame/CookedPC/UI_SinglePlayer_SF.xxx $(MTSR_METALLIB)
+app: build/Singularity runtime/Info.plist $(OVERRIDE)/RvGame/CookedPC/UI_SinglePlayer_SF.xxx
 	@test -f "$(GAME_ICON)" || { echo "The game folder has no $(GAME_ICON) (the icon of the GOG release)."; exit 1; }
 	@test -f "$(GAME_SPLASH)" || { echo "The game folder has no $(GAME_SPLASH) (the splash image of the game)."; exit 1; }
 	rm -rf $(APP)
@@ -131,7 +147,6 @@ ifeq ($(LOGGING),1)
 endif
 	mkdir -p $(APP)/Contents/Resources
 	cp -R $(OVERRIDE) $(APP)/Contents/Resources/Override
-	cp $(MTSR_METALLIB) $(APP)/Contents/Resources/MTSR.metallib
 	sips -s format png "$(GAME_ICON)" --out build/AppIcon.png >/dev/null
 	sips -s format icns build/AppIcon.png --out $(APP)/Contents/Resources/AppIcon.icns >/dev/null
 	cp "$(GAME_SPLASH)" $(APP)/Contents/Resources/Splash.bmp
@@ -184,7 +199,7 @@ release: release/first_run.m release/Info.plist
 	git ls-files -z | xargs -0 -I{} rsync -R "{}" $(RELEASE_APP)/Contents/Resources/Source/
 	git rev-parse HEAD > $(RELEASE_APP)/Contents/Resources/SourceRevision.txt
 	@$(MAKE) -n -C $(RELEASE_APP)/Contents/Resources/Source build/Singularity >/dev/null || { echo "The source code of the release cannot start a build (the message before this one gives the cause). A file that the build needs is not in git."; exit 1; }
-	@test -f $(RELEASE_APP)/Contents/Resources/Source/$(MTSR_METALLIB) || { echo "The source code of the release has no $(MTSR_METALLIB). The file is not in git."; exit 1; }
+	@test -f $(RELEASE_APP)/Contents/Resources/Source/$(MTSR_LIB) || { echo "The source code of the release has no $(MTSR_LIB). The file is not in git."; exit 1; }
 	plutil -lint $(RELEASE_APP)/Contents/Info.plist
 	codesign --force --sign - $(RELEASE_APP)
 	cd $(RELEASE) && ditto -c -k --keepParent Singularity.app Singularity-Mac-ARM64.zip
