@@ -1,0 +1,10 @@
+MTSR2.2 (NeonUpscaler): the origin of the files in this folder.
+
+- include/NeonUpscaler.h, src/NeonUpscaler.metal and src/NeonUpscaler.mm are the files of the MTSR2.2 repository on
+  2026-12-16: commit da6413a with the changes of ideas 81 to 85 and Metal 4.1 (line 675 of NeonUpscaler.mm sets
+  MTLLanguageVersion4_1). On that day the MTSR2.2 repository had these changes, but not in a commit.
+- SHA-256 of the files (first 16 digits): NeonUpscaler.h 52bb19e8545f01a3, NeonUpscaler.metal 6fbf6949d25fd613,
+  NeonUpscaler.mm 25cdd41ee4763c38.
+- libNeonUpscaler.a is the compiled form of these source files ("make mtsr"). "make mtsr-check" compares the two.
+
+When you copy new MTSR2.2 files into this folder, update this file, run "make mtsr", and commit the library.

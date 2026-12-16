@@ -195,7 +195,7 @@ constant half   kNoiseR          = 0.33h;   // share of the four samples' own ra
 constant bool   kYoungLineKeep   = true;   // Claude (74): see blockClean in neon_reconstruct
 constant bool   kLinePlace       = true;   // Claude (71, on since 78): where a block's thin lines lie is part of its signature (see neon_prepare)
 constant uint   kCleanBase       = 81u;    // Claude (74): kMaxAge + 1 in NeonUpscaler.mm, the longest comparison span
-constant bool   kLineColour      = true;    // Claude (69): on since 78 (the user took its 0.08 ms in the sharpen pass)
+constant bool   kLineColour      = false;   // Claude (69): on in 79; off again in 81: in Alan Wake 2 at 3x it ringed every leaf dark and specked the sky (any pixel unlike both sides read as a line)
 constant half   kLineStepMax     = 1.5h;   // Claude (69): a sharpened one-pixel line gets its colour as well as its contrast
 constant half   kLineColourMax   = 1.5h;   // Claude (69): sharpening adds at most half of a one-pixel line's own contrast
 constant bool   kEdgeOffsets     = true;
@@ -380,7 +380,9 @@ static inline bool is_finite_bits(float x) {
 
 static inline float3 sanitize_nonneg(float3 c) {
     bool3 ok = bool3(is_finite_bits(c.r), is_finite_bits(c.g), is_finite_bits(c.b));
-    return max(select(float3(0.0f), c, ok), 0.0f);
+    // Claude (85): capped too: a 32-bit input times the exposure (up to 1e6) could overflow to inf, and the
+    // tonemap made that NaN. 1e30 is far past anything a game shows and leaves room for any exposure.
+    return clamp(select(float3(0.0f), c, ok), 0.0f, 1.0e30f);
 }
 
 static inline float2 sanitize_mv(float2 v) {
@@ -482,7 +484,7 @@ static inline float sig_peak(float4 sg) {
     const float co = (sg.y - kMeanBias) * 2.0f, cg = (sg.z - kMeanBias) * 2.0f;
     const float t  = sg.x - 0.5f * cg;
     const float b  = t - 0.5f * co;
-    return clamp(max(cg + t, max(b, b + co)), sg.x, 0.9995f);
+    return clamp(max(cg + t, max(b, b + co)), min(sg.x, 0.9995f), 0.9995f);   // Claude (85): bounds in order
 }
 static inline float4 rescale_sig(float4 sg, float ratio) {
     float f = exposure_rescale(sig_peak(sg), ratio);
@@ -1042,10 +1044,13 @@ kernel void neon_prepare(
                 // texels around this place says what the near thing was. Only read where receded is set.
                 if (receded > 0.0f && (lineStill || lineAsOne)) {
                     const float2 tx = P.invTexRender;
-                    const half4 gA = prevDepth.gather(gSamp, gUV - tx, int2(0), component::y);
-                    const half4 gB = prevDepth.gather(gSamp, gUV + float2(tx.x, -tx.y), int2(0), component::y);
-                    const half4 gC = prevDepth.gather(gSamp, gUV + float2(-tx.x, tx.y), int2(0), component::y);
-                    const half4 gD = prevDepth.gather(gSamp, gUV + tx, int2(0), component::y);
+                    // Claude (85): kept inside last frame's render area (as the lane clamps above): with a
+                    // smaller last frame the +1 texel side reached stale texels past (pw, ph)
+                    const float2 uHi = float2(P.prevRenderMax) * tx;
+                    const half4 gA = prevDepth.gather(gSamp, min(gUV - tx, uHi), int2(0), component::y);
+                    const half4 gB = prevDepth.gather(gSamp, min(gUV + float2(tx.x, -tx.y), uHi), int2(0), component::y);
+                    const half4 gC = prevDepth.gather(gSamp, min(gUV + float2(-tx.x, tx.y), uHi), int2(0), component::y);
+                    const half4 gD = prevDepth.gather(gSamp, min(gUV + tx, uHi), int2(0), component::y);
                     if (min(min(min(gA.x, gA.y), min(gA.z, gA.w)), min(min(gB.x, gB.y), min(gB.z, gB.w))) < 0.0h ||
                         min(min(min(gC.x, gC.y), min(gC.z, gC.w)), min(min(gD.x, gD.y), min(gD.z, gD.w))) < 0.0h) receded = 0.0f;
                 }
@@ -1377,7 +1382,7 @@ kernel void neon_prepare(
             const float pTm = sig_peak(float4(yTm, totSig.y * invN * 0.5f + kMeanBias,
                                               totSig.z * invN * 0.5f + kMeanBias, 0.0f));
             float yLin = yTm / ((1.0f - pTm) * max(expScale, 1e-6f));
-            float lg   = clamp(log2(yLin + 1e-5f), -20.0f, 12.0f);
+            float lg   = clamp(log2(yLin + 1e-5f), -20.0f, 20.0f);   // Claude (82): was 12 (scene luma 4096); Alan Wake 2 outdoors runs near 10000 (its exposure 0.000093)
             atomic_fetch_add_explicit(&frameStats[kStatStride * P.statSlot + 1u], uint((lg + 20.0f) * 64.0f + 0.5f),
                                       memory_order_relaxed);
         }
@@ -1385,7 +1390,15 @@ kernel void neon_prepare(
         float  meanY  = clamp(totSig.x * invN, 0.0f, 1.0f);
         float  meanCo = clamp(totSig.y * invN * 0.5f + kMeanBias, 0.0f, 1.0f);
         float  meanCg = clamp(totSig.z * invN * 0.5f + kMeanBias, 0.0f, 1.0f);
-        float  quadY  = clamp(totSig.w * invN * 0.5f + kMeanBias, 0.0f, 1.0f);
+        // Claude (84): the pattern weights sum to 0 over a full block only. A block cut by the right or
+        // bottom edge kept the mean of its inside weights (1 with 1-4 columns), so a bright cut block
+        // read above the line mark (0.765) and the line rule fired on it. Centred on the inside pixels'
+        // own weight sum it stays in the full block's range (at most 0.752); full blocks do not change.
+        const uint2 nIn  = min(P.renderSize - tgid * 8u, uint2(8u));
+        const float wsx  = float(min(nIn.x, 4u)) - float(max(nIn.x, 4u) - 4u);
+        const float wsy  = float(min(nIn.y, 4u)) - float(max(nIn.y, 4u) - 4u);
+        const float wSum = kQuadSides ? wsx * float(nIn.y) + 0.5f * wsy * float(nIn.x) : wsx * wsy;
+        float  quadY  = clamp((totSig.w - wSum * invN * totSig.x) * invN * 0.5f + kMeanBias, 0.0f, 1.0f);
         float4 curSig = float4(meanY, meanCo, meanCg, quadY);
 
         float2 avgMv      = totAux.xy * invN;
@@ -2446,15 +2459,25 @@ kernel void neon_reconstruct(
     // rows (blinds): their history is off the flat level by the same amount from one pixel to the next,
     // where a texture's changes (a third of the pixels or more must differ from their neighbour by half
     // the remembered spread).
-    if (kFlatChange && blockChange > 0.012h && hasHist && mvLen > 0.25f && !isSpike &&
-        spanMax * 3.375h < max(sigMax * 2.5h, 0.012h)) {
+    // Claude (85): the neighbour's value is read outside the per-pixel test: a lane that skipped it gave an
+    // undefined value. A neighbour that does not take part (or lies past the display edge) casts no
+    // "differs" vote.
+    if (kFlatChange) {
+    const bool flatQ = blockChange > 0.012h && hasHist && mvLen > 0.25f && !isSpike &&
+                       spanMax * 3.375h < max(sigMax * 2.5h, 0.012h);
+    half dev = 0.0h;
+    if (flatQ) {
+        const half hY = dot(history.sharp, half3(0.25h, 0.5h, 0.25h));
+        dev = hY - clamp(hY, sLo.x, sHi.x);
+    }
+    const half devN = simd_shuffle_xor(dev, ushort(1));   // the pixel beside this one in its row
+    const bool nQ   = simd_shuffle_xor(ushort(flatQ ? 1u : 0u), ushort(1)) != 0u && (gid.x ^ 1u) < P.displaySize.x;
+    if (flatQ) {
         const half padG = 2.0h * (0.0012h + 0.0022h * sqrt(max(mu.x, 0.0h)));
-        const half hY   = dot(history.sharp, half3(0.25h, 0.5h, 0.25h));
-        const half dev  = hY - clamp(hY, sLo.x, sHi.x);
-        const half devN = simd_shuffle_xor(dev, ushort(1));   // the pixel beside this one in its row
         const float3 vote = simd_sum(float3(1.0f, (abs(dev) > max(padG, 0.25h * sigMax)) ? 1.0f : 0.0f,
-                                            (abs(dev - devN) > max(padG, 0.35h * sigMax)) ? 1.0f : 0.0f));
+                                            (nQ && abs(dev - devN) > max(padG, 0.35h * sigMax)) ? 1.0f : 0.0f));
         if (vote.x >= 8.0f && vote.y >= 0.65f * vote.x && vote.z >= 0.30f * vote.x) open = 0.0h;
+    }
     }
     // Low contrast in the current four taps can hide fine detail seen
     // on other jitter phases. Keep it only while the surface stays valid.
@@ -2754,13 +2777,22 @@ kernel void neon_reconstruct(
     if (!fullSettledLanczos) {
         // Tight 0.50 px un-jittering box at Native 1x (DLAA-class sharpness); 0.80 px at 2x, 0.95 px at 3x.
         half boxMove = half(mix(0.50f, 0.50f + 0.15f * P.scale.x, saturate((P.scale.x - 1.0f) * 2.0f)));
-        half boxR    = mix(boxMove, 0.50h, stillR);
+        // Claude (81): a moving pixel keeps 2 to 4 frames, and the box takes this frame's sample only when
+        // one lands in it: (2 x box / scale)^2 of the frames. Up to 2x that is 0.64 or more (2x: 0.8 px);
+        // at 3x the 0.95 px box caught one on 0.4 of the frames, so a moving pixel held about one point
+        // sample: busy texture came out as hard dots (dark marks on skin in Alan Wake 2 at Ultra
+        // Performance) where MetalFX shows soft marks. Above 2x the box grows with the scale (0.4 x scale,
+        // 3x: 1.2 px) so it is hit as often as at 2x. Across a clear edge or line (aK) it keeps the old
+        // width (bn below), so edges and wires are drawn as before; 2x and below do not change.
+        const half boxMoveW = max(boxMove, half(0.40f * P.scale.x));
+        half boxR    = mix(boxMoveW, 0.50h, stillR);
+        const half boxRAcross = mix(boxMove, 0.50h, stillR);
 
         const half natK     = half(1.0f - saturate(4.0f * (max(P.scale.x, P.scale.y) - 1.0f)));
         half aK = smoothstep(0.35h, 0.75h, aniso) * (isDither ? 0.0h : 1.0h) * (1.0h - stillR * ((aniso > 0.01h) ? max(natK, smoothstep(0.08h, 0.20h, abs(eDirVal.y) / aniso)) : 1.0h));
         const half natStill = stillR * natK;
         const half kB       = mix(4.0h, 32.0h, natStill);
-        half bn = boxR * (1.0h - 0.45h * aK);
+        half bn = mix(boxR, boxRAcross, aK) * (1.0h - 0.45h * aK);   // 81
         half bt = boxR * (1.0h + 0.55h * aK);
 
         const bool boxOnly = (ramp >= 0.999f);
@@ -3118,7 +3150,9 @@ kernel void neon_reconstruct(
             const float kL  = float(stillR) * max(nat, boxPart ? sL : 0.0f);
             if (kL > 0.0f) {
                 const float3 addC = denC > 1e-4f ? float3(numC) * (1.0f / denC) : float3(curTm);
-                whL = mix(1.0f, 1.0f / (1.0f - float(max(clippedTm.r, max(clippedTm.g, clippedTm.b)))), kL);
+                // Claude (84): capped as wcL: a history at the 0.9995 ceiling brightened 2x or more (exposure
+                // rescale, relight) rounds to 1.0 in 16 bits and made this weight infinite
+                whL = mix(1.0f, 1.0f / (1.0f - min(float(max(clippedTm.r, max(clippedTm.g, clippedTm.b))), 0.9995f)), kL);
                 wcL = mix(1.0f, 1.0f / (1.0f - min(max(addC.r, max(addC.g, addC.b)), 0.9995f)), kL);
             }
         }
@@ -3315,6 +3349,7 @@ static inline void sh_process_pixel(
         }
     }
     half3 c = half3(0.0h);
+    half3 cRaw = rawOwn;   // Claude (84): the smoothed colour in the history's own key (see the walk)
 
     // Clear line or edge: pre-check 3x3 contrast before SH_CELL + zero-sqrt half-angle trig identity!
     half acrossK = 0.0h, lineK = 0.0h, yAl = 0.0h, yBl = 0.0h, stairCalm = 0.0h;
@@ -3443,17 +3478,20 @@ static inline void sh_process_pixel(
                             constexpr sampler walkSamp(coord::normalized, address::clamp_to_edge, filter::linear);
                             const half3 cOwn = sh_toMtsr(rawOwn, shKeyH, shKeyM1H);
                             half3 sum = cOwn;
+                            half3 sumRaw = rawOwn;   // Claude (84): the same average in the history's own key
                             half  cnt = 1.0h;
                             int   stepsNeg = 0, stepsPos = 0;
                             for (int side = -1; side <= 1; side += 2) {
                                 int steps = 0;
                                 for (int k = 1; k <= reach; ++k) {
                                     const float2 q  = float2(gid) + float(side * k) * ta;
-                                    const half3  t  = sh_toMtsr(inTm.sample(walkSamp, (q + 0.5f - ownOff) * invDisp, level(0)).rgb, shKeyH, shKeyM1H);
+                                    const half3  tR = inTm.sample(walkSamp, (q + 0.5f - ownOff) * invDisp, level(0)).rgb;
+                                    const half3  t  = sh_toMtsr(tR, shKeyH, shKeyM1H);
                                     const half   yt = dot(t, kYh);
                                     if (yt < bLo - margin || yt > bHi + margin) break;
                                     const half wt = 1.0h - half(k) * tent;
                                     sum += t * wt;
+                                    sumRaw += tR * wt;
                                     cnt += wt;
                                     ++steps;
                                 }
@@ -3462,6 +3500,10 @@ static inline void sh_process_pixel(
                             // Preserve sharp 90-deg corners / T-junctions where one walk side terminates immediately.
                             const half cornerK = (min(stepsNeg, stepsPos) == 0) ? 0.25h : 1.0h;
                             c    = mix(cOwn, sum / cnt, sm * cornerK);
+                            // Claude (84): written from this one. With the game-key remap (shKey 2.27) a history
+                            // at its 0.9995 ceiling becomes 0.99979 and rounds to 1.0 in 16 bits, so the light
+                            // rebuilt from c was up to 14x too bright (sparkles on lamp and sun edges)
+                            cRaw = mix(rawOwn, sumRaw / cnt, sm * cornerK);
                             yc   = dot(c, kYh);
                             mOwn = max(c.r, max(c.g, c.b));
                             smoothedPixel = true;
@@ -3481,7 +3523,7 @@ static inline void sh_process_pixel(
 
     if (!kDoSharpen) {
         if (smoothedPixel) {
-            sh_writeTm(outputColor, gid, c, expScale);
+            sh_writeTm(outputColor, gid, cRaw, expScaleRaw);
         } else if (!kIndirectTiles) {
             sh_writeTm(outputColor, gid, rawOwn, expScaleRaw);
         }
@@ -3549,7 +3591,7 @@ static inline void sh_process_pixel(
         gain *= 1.0h - (1.0h - kShFaintH) * faint * (1.0h - slid);
     }
     if (gain <= 0.0h) {
-        if (smoothedPixel) sh_writeTm(outputColor, gid, c, expScale);
+        if (smoothedPixel) sh_writeTm(outputColor, gid, cRaw, expScaleRaw);
         else               sh_writeTm(outputColor, gid, rawOwn, expScaleRaw);
         return;
     }
@@ -3590,7 +3632,10 @@ static inline void sh_process_pixel(
         const half pushK  = !kLinePushOnly ? 1.0h : (ridge ? half(1.0f - saturate((nAcc - 16.0f) * 0.125f)) : 0.0h);
         const half upRoom = kNoHalo ? kTexOvershoot * pushK * max(yc - mx9, 0.0h) : 0.0h;
         const half dnRoom = kNoHalo ? kTexOvershoot * pushK * max(mn9 - yc, 0.0h) : 0.0h;
-        ySh -= mix(1.0h, max(half(P.ringLimit), brightK), slideK) * max(ySh - (hi9 + upRoom), 0.0h);
+        // Claude (83): both sides keep the same share past the range. The bright side kept 0.75 (ringLimit 0.25
+        // from 2x, all of it below 1.75x) and the dark side 0.5, so every slid textured pixel came out a little
+        // brighter on average: Alan Wake 2 at 3x ran 2-5 % brighter than MetalFX, most in the shadows.
+        ySh -= mix(1.0h, max(max(half(P.ringLimit), kShDarkRimH), brightK), slideK) * max(ySh - (hi9 + upRoom), 0.0h);
         ySh += mix(1.0h, max(kShDarkRimH, brightK),       slideK) * max((lo9 - dnRoom) - ySh, 0.0h);
     }
     // Claude (69): a one-pixel line holds a part of the line's colour and a part of what is behind it.
@@ -3621,7 +3666,7 @@ static inline void sh_process_pixel(
     const half capM  = min(mix(kShCeilH, mX, brightK), kShCeilH);
     const half ratio = yc > 1.0e-4h ? min(max(ySh, 0.0h) / yc, max(capM / max(mOwn, 1.0e-4h), 1.0h)) : 1.0h;
     if (ratio == 1.0h) {
-        if (smoothedPixel) sh_writeTm(outputColor, gid, c, expScale);
+        if (smoothedPixel) sh_writeTm(outputColor, gid, cRaw, expScaleRaw);
         else               sh_writeTm(outputColor, gid, rawOwn, expScaleRaw);
         return;
     }
@@ -3633,18 +3678,22 @@ static inline void sh_process_pixel(
     // brightest channel, so its inverse must too; the inverse here used each channel's own value, and a
     // brighter or darker result changed the balance of the channels (orange went redder on the bright
     // side of an edge, greyer on the dark side). The brightest channel gets the same value as before.
-    if (smoothedPixel) {
-        const float  r   = float(ratio);
-        const float  den = max(1.0f - float(mOwn) * r, 1.5e-5f);
-        const float3 lin = float3(c) * (r / den);
-        outputColor.write(half4(half3(min(lin / max(expScale, 1e-6f), 65504.0f)), 1.0h), gid);
-    } else {
+    // Claude (83): sharpening moves the tonemapped value by the same step up as down, but the inverse curve
+    // is steeper above, so a step up added more light than the same step down took away: sharpened texture
+    // came out brighter on average (Alan Wake 2: 2-5 % brighter than MetalFX). A brightened pixel now gains
+    // exactly the light a darkened one would lose for the same step (the mirror of the step down), so the
+    // light is kept. Darkened pixels are unchanged.
+    // Claude (84): a smoothed pixel too, from its colour in the history's own key (cRaw): the remapped c
+    // loses the brightest values to 16-bit rounding (see the walk).
+    {
         // Exact algebraic cancellation of kShKey: skips sh_toMtsr(rawOwn) and preserves FP16 highlight precision.
-        const float3 rf  = float3(rawOwn);
+        const float3 rf  = float3(smoothedPixel ? cRaw : rawOwn);
         const float  mR  = max(rf.r, max(rf.g, rf.b));
         const float  r   = float(ratio);
-        const float  den = max(1.0f - mR + P.shKey * mR * (1.0f - r), 1.5e-5f);
-        const float3 lin = rf * (r / den);
+        const float  r2  = 2.0f - r;   // Claude (83): see above
+        const float  k   = (r > 1.0f) ? (2.0f / max(1.0f - mR, 1.5e-5f) - r2 / max(1.0f - mR + P.shKey * mR * (1.0f - r2), 1.5e-5f))
+                                      : (r / max(1.0f - mR + P.shKey * mR * (1.0f - r), 1.5e-5f));
+        const float3 lin = rf * k;
         outputColor.write(half4(half3(min(lin / max(expScaleRaw, 1e-6f), 65504.0f)), 1.0h), gid);
     }
 }
@@ -3819,7 +3868,7 @@ kernel void neon_exposure(
 
     const float4 prevA = (P.isFirstFrame != 0u) ? float4(P.initExposure, 1.0f, 0.0f, 0.0f) : exposure[2u * P.prevStatSlot];
     const float4 prevB = (P.isFirstFrame != 0u) ? float4(0.0f) : exposure[2u * P.prevStatSlot + 1u];
-    const float  prevE = clamp(prevA.x, 1e-4f, 1e4f);
+    const float  prevE = clamp(prevA.x, 1e-6f, 1e6f);   // 82: was 1e-4 .. 1e4
     float e        = prevE;
     float tracking = (P.reset != 0u) ? 0.0f : prevA.z;
     float lumaAvg  = prevB.x;
@@ -3863,7 +3912,7 @@ kernel void neon_exposure(
         // that drifts by a hair every frame (eye adaptation) is held until it moves 1/8 stop, as MTSR:
         // each change rescales history and the same-jitter store. Output brightness is unaffected.
         const float v = gameExposure.read(uint2(0)).r * P.exposureTexScale;
-        e = (is_finite_bits(v) && v > 1e-4f && v < 1e4f) ? v : prevE;
+        e = (is_finite_bits(v) && v > 1e-6f && v < 1e6f) ? v : prevE;   // 82
         if (P.reset == 0u && P.isFirstFrame == 0u && abs(log2(e / prevE)) < 0.125f) e = prevE;
         tracking = 0.0f;
     } else if (P.manualExposure > 0.0f) {
@@ -3871,7 +3920,7 @@ kernel void neon_exposure(
         tracking = 0.0f;
     } else if (P.hasStats != 0u) {
         const float lumaUse = kExpBlackSafe ? max(lumaAvg, -5.0f) : lumaAvg;   // 27
-        float d = clamp(P.keyLog2 - lumaUse, -13.0f, 13.0f) - log2(prevE);
+        float d = clamp(P.keyLog2 - lumaUse, -24.0f, 24.0f) - log2(prevE);   // 82: was +-13 stops
         if (P.snap != 0u || (kExpBlackSafe && d < -1.0f)) {   // 27: too bright: no slow walk down
             e        = prevE * exp2(d);
             tracking = 0.0f;
@@ -3883,7 +3932,7 @@ kernel void neon_exposure(
                 e = prevE * exp2(clamp(d, -maxStep, maxStep));
             }
         }
-        e = clamp(e, 1e-4f, 1e4f);
+        e = clamp(e, 1e-6f, 1e6f);   // 82
     }
 
     float ratio = e / prevE;

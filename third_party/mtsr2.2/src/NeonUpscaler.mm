@@ -393,6 +393,7 @@ struct Upscaler::Impl {
     uint32_t prevMatchAge = 0;   // last frame's matched age (0: none)
     // Claude (63): a jitter that never repeats within the slots (see the match in encode)
     uint64_t lastExactFrame = 0; // the last frame whose jitter equalled a stored one
+    uint32_t exactRun       = 0; // Claude (85): exact matches in a row (ends nearMode)
     bool     nearMode       = false;
 
     struct Retired {
@@ -404,11 +405,13 @@ struct Upscaler::Impl {
     bool warnedInputs = false;
     bool warnedAlloc  = false;
     bool warnedMask   = false;
+    bool warnedNumbers = false;   // Claude (85)
     uint32_t stableFrames = 0;      // Claude: frames in a row at one render size (see Config::shrinkAfterFrames)
     // Claude: only the previous side survives prepare, with phase data on a same-grid shrink.
     enum class CopyHistory { None, Previous, SameGrid };
     struct ResizeCopy { id<MTLTexture> from, to; MTLSize size; };
     std::vector<ResizeCopy> copies;
+    bool clearReproj = false;   // Claude (85): a new reprojBuf is zeroed before its first use (see encode)
 
     // Claude (34): storeW x storeH is the phase store's own size (0 = what w x h and slots need).
     bool allocRender(uint32_t w, uint32_t h, uint32_t slots, CopyHistory keep = CopyHistory::None,
@@ -422,7 +425,14 @@ struct Upscaler::Impl {
 };
 
 Upscaler::Upscaler() : impl_(std::make_unique<Impl>()) {}
-Upscaler::~Upscaler() = default;
+// Claude (85): Metal 4 command buffers do not hold what they use, so frames still on the GPU may read
+// this upscaler's buffers, textures and pipelines after it is destroyed. They are let go 2 s later.
+Upscaler::~Upscaler() {
+    if (!impl_) return;
+    Impl* held = impl_.release();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * int64_t(NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ delete held; });
+}
 
 uint32_t Upscaler::jitterPhaseCount(uint32_t renderWidth, uint32_t displayWidth) {
     if (renderWidth == 0u || displayWidth == 0u) return 32u;
@@ -599,6 +609,7 @@ bool Upscaler::Impl::allocRender(uint32_t w, uint32_t h, uint32_t slots, CopyHis
         motionTex[i] = mot[i]; depthTex[i] = dep[i]; momMeanTex[i] = mean[i]; momBoxTex[i] = box[i]; blockSigTex[i] = sig[i]; tileMemTex[i] = tmem[i];
     }
     edgeDirTex = edge; phaseStoreTex = phase; changeFlagTex = flag; reprojBuf = rep;
+    clearReproj = true;   // Claude (85): Metal does not promise new memory is zero; scatter max-merges into it
     for (id o : fresh) [residency addAllocation:(id<MTLAllocation>)o];
     [residency commit];
     bindRender();
@@ -639,10 +650,37 @@ bool Upscaler::init(id<MTLDevice> device, id<MTL4Compiler> compiler, const Confi
         cfgIn.displayWidth == 0 || cfgIn.displayHeight == 0) {
         return false;
     }
+    // Claude (85): encode() refuses a render size above the display's (see there), so such a Config could
+    // never draw a frame; it is refused here, where the caller sees it.
+    if (cfgIn.renderWidth > cfgIn.displayWidth || cfgIn.renderHeight > cfgIn.displayHeight) {
+        fprintf(stderr, "NeonUpscaler: render size %ux%u is above the display size %ux%u\n",
+                cfgIn.renderWidth, cfgIn.renderHeight, cfgIn.displayWidth, cfgIn.displayHeight);
+        return false;
+    }
+
+    // Claude (85): a second init() replaces every buffer, texture and pipeline while frames that use them
+    // may still be on the GPU. A copy of the old state holds them 2 s; the old allocations stay in the
+    // residency set (kept, so a queue it is attached to stays right) for a ring of frames of the new setup.
+    if (s.residency) {
+        std::vector<id> old;
+        for (id o : std::initializer_list<id>{ s.historyTex[0], s.historyTex[1], s.dummyTex, s.constBuf, s.statBuf, s.expBuf,
+                                              s.indirectBuf, s.edgeTileBuf[0], s.edgeTileBuf[1], s.motionTex[0], s.motionTex[1],
+                                              s.depthTex[0], s.depthTex[1], s.momMeanTex[0], s.momMeanTex[1], s.momBoxTex[0],
+                                              s.momBoxTex[1], s.blockSigTex[0], s.blockSigTex[1], s.tileMemTex[0], s.tileMemTex[1],
+                                              s.edgeDirTex, s.phaseStoreTex, s.changeFlagTex, s.reprojBuf })
+            if (o) old.push_back(o);
+        for (const Impl::Retired& r : s.retired) old.insert(old.end(), r.objects.begin(), r.objects.end());
+        Impl* held = new Impl(s);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * int64_t(NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ delete held; });
+        s.retired.clear();
+        if (s.residency.device == device) s.retired.push_back({ 0, std::move(old), nullptr });   // frameIndex restarts at 0 below
+        else                              s.residency = nil;   // another device: a new set; the old one stays in `held`
+    }
 
     Config cfg = cfgIn;
-    cfg.maxRenderWidth  = std::max(cfg.maxRenderWidth,  cfg.renderWidth);
-    cfg.maxRenderHeight = std::max(cfg.maxRenderHeight, cfg.renderHeight);
+    cfg.maxRenderWidth  = std::min(std::max(cfg.maxRenderWidth,  cfg.renderWidth),  cfg.displayWidth);    // Claude (85): never usable above
+    cfg.maxRenderHeight = std::min(std::max(cfg.maxRenderHeight, cfg.renderHeight), cfg.displayHeight);
 
     s.device           = device;
     s.cfg              = cfg;
@@ -656,13 +694,14 @@ bool Upscaler::init(id<MTLDevice> device, id<MTL4Compiler> compiler, const Confi
     s.allocW = s.allocH = s.renderGrowths = 0;
     s.period = s.prevMatchAge = 0;
     s.lastExactFrame   = 0;
+    s.exactRun         = 0;
     s.nearMode         = false;
     s.warnedInputs     = false;
     s.warnedMask       = false;
+    s.warnedNumbers    = false;
     s.stableFrames     = 0;
     s.copies.clear();
     s.clearSlots();
-    s.retired.clear();
 
     NSError* err = nil;
     id<MTLLibrary> lib = nil;
@@ -803,10 +842,12 @@ bool Upscaler::init(id<MTLDevice> device, id<MTL4Compiler> compiler, const Confi
         [tShp setAddress:s.edgeTileBuf[cur].gpuAddress      atIndex:2];
     }
 
-    MTLResidencySetDescriptor* rsd = [MTLResidencySetDescriptor new];
-    rsd.label           = @"NeonUpscalerResidency";
-    rsd.initialCapacity = 32;
-    s.residency = [device newResidencySetWithDescriptor:rsd error:&err];
+    if (!s.residency) {   // Claude (85): kept on a second init (see above)
+        MTLResidencySetDescriptor* rsd = [MTLResidencySetDescriptor new];
+        rsd.label           = @"NeonUpscalerResidency";
+        rsd.initialCapacity = 32;
+        s.residency = [device newResidencySetWithDescriptor:rsd error:&err];
+    }
     if (!s.residency) {
         fprintf(stderr, "NeonUpscaler: residency set failed: %s\n",
                 err.localizedDescription.UTF8String);
@@ -838,9 +879,10 @@ void Upscaler::detachResidency(id<MTL4CommandQueue> queue) {
     }
 }
 
-bool Upscaler::encode(id<MTL4CommandBuffer> cmd, const FrameParams& fp) {
+bool Upscaler::encode(id<MTL4CommandBuffer> cmd, const FrameParams& fpIn) {
     auto& s = *impl_;
     if (!s.ready || !cmd) return false;
+    FrameParams fp = fpIn;
     if (!fp.colorTexture || !fp.depthTexture || !fp.motionTexture || !fp.outputTexture) {
         if (!s.warnedInputs) {
             fprintf(stderr, "NeonUpscaler: encode() skipped, color/depth/motion/output textures are all required\n");
@@ -848,6 +890,39 @@ bool Upscaler::encode(id<MTL4CommandBuffer> cmd, const FrameParams& fp) {
         }
         return false;
     }
+    // Claude (85): textures the passes cannot use (a texture array, multisampled, no read or write use)
+    // were recorded anyway and the frame reported as drawn.
+    auto usable = [](id<MTLTexture> t, MTLTextureUsage need) {
+        return !t || (t.textureType == MTLTextureType2D && t.sampleCount == 1 && (t.usage & need) == need);
+    };
+    if (!usable(fp.colorTexture, MTLTextureUsageShaderRead) || !usable(fp.depthTexture, MTLTextureUsageShaderRead) ||
+        !usable(fp.motionTexture, MTLTextureUsageShaderRead) || !usable(fp.outputTexture, MTLTextureUsageShaderWrite) ||
+        !usable(fp.reactiveTexture, MTLTextureUsageShaderRead) || !usable(fp.exposureTexture, MTLTextureUsageShaderRead)) {
+        if (!s.warnedInputs) {
+            fprintf(stderr, "NeonUpscaler: encode() skipped, a texture is not a single-sample 2D texture with read "
+                            "(inputs) or write (output) use\n");
+            s.warnedInputs = true;
+        }
+        return false;
+    }
+    // Claude (85): numbers that are not finite. A broken jitter or vector scale starts the frame afresh
+    // (reset) with none; a broken exposure is left to the next source (see manualExposure); an exposure is
+    // kept to the range the auto exposure uses (1e-6 .. 1e6).
+    if (!std::isfinite(fp.jitterX) || !std::isfinite(fp.jitterY) ||
+        !std::isfinite(fp.motionVectorScaleX) || !std::isfinite(fp.motionVectorScaleY)) {
+        if (!s.warnedNumbers) {
+            fprintf(stderr, "NeonUpscaler: a jitter or motion vector scale is not a finite number; that frame is a reset\n");
+            s.warnedNumbers = true;
+        }
+        fp.jitterX = std::isfinite(fp.jitterX) ? fp.jitterX : 0.0f;
+        fp.jitterY = std::isfinite(fp.jitterY) ? fp.jitterY : 0.0f;
+        fp.motionVectorScaleX = std::isfinite(fp.motionVectorScaleX) ? fp.motionVectorScaleX : 0.0f;
+        fp.motionVectorScaleY = std::isfinite(fp.motionVectorScaleY) ? fp.motionVectorScaleY : 0.0f;
+        fp.reset = true;
+    }
+    fp.preExposure = std::isfinite(fp.preExposure) ? std::min(fp.preExposure, 1.0e6f) : 0.0f;
+    if (!std::isfinite(fp.cameraNear)) fp.cameraNear = 0.0f;
+    if (!std::isfinite(fp.cameraFar))  fp.cameraFar  = 0.0f;
     // Claude: this frame's render size (dynamic resolution), in the top-left of the input textures.
     // Textures may be larger than it (games and D3DMetal allocate for dynamic resolution).
     const uint32_t cw = fp.renderWidth  ? fp.renderWidth  : s.cfg.renderWidth;
@@ -945,7 +1020,9 @@ bool Upscaler::encode(id<MTL4CommandBuffer> cmd, const FrameParams& fp) {
     if (isReset) s.framesSinceReset = 0;
     // Claude: a new size inside the textures keeps the history: last frame's grid is mapped (prevScale).
     // Its 8x8 blocks no longer line up, so stillness and the same-jitter slots restart.
-    if (isReset || sizeChanged) s.clearSlots();
+    // Claude (85): the wait for a repeat starts again too, so a run of resets (loading screens) or of
+    // size changes, which empty the slots, is not taken for a jitter that never repeats.
+    if (isReset || sizeChanged) { s.clearSlots(); s.lastExactFrame = s.frameIndex; s.exactRun = 0; }
 
     const uint32_t bw = divUp(cw, 8u), bh = divUp(ch, 8u);
     const uint32_t pw = sizeChanged ? s.prevW : cw, ph = sizeChanged ? s.prevH : ch;
@@ -1009,8 +1086,15 @@ bool Upscaler::encode(id<MTL4CommandBuffer> cmd, const FrameParams& fp) {
     if (match >= 0) {
         s.lastExactFrame = s.frameIndex;
         s.period = age;
+        // Claude (85): a jitter that repeats again (8 exact matches in a row) leaves the nearest-jitter
+        // mode; it stayed on until init. The pattern switch back is covered as the one into it (quadSame).
+        if (s.nearMode && ++s.exactRun >= 8u) s.nearMode = false;
     } else {
-        if (!s.nearMode && s.frameIndex - s.lastExactFrame > uint64_t(s.phases) + 8u) s.nearMode = true;
+        s.exactRun = 0;
+        if (!s.nearMode && s.frameIndex - s.lastExactFrame > uint64_t(s.phases) + 8u) {
+            s.nearMode = true;
+            s.period   = 0;   // Claude (85): no cycle (boxAll then 1, as for a cycle never measured)
+        }
         if (s.nearMode) {
             float best = 1e9f;
             for (uint32_t i = 0; i < s.phases; ++i) {
@@ -1070,7 +1154,7 @@ bool Upscaler::encode(id<MTL4CommandBuffer> cmd, const FrameParams& fp) {
     [enc pushDebugGroup:@"NeonUpscaler"];
 
     const MTLStages kOutsideStages = MTLStageFragment | MTLStageDispatch | MTLStageBlit;
-    const bool copying = !s.copies.empty();
+    const bool copying = !s.copies.empty() || s.clearReproj;
     if (s.cfg.emitQueueBarriers || copying) {
         // Inputs rendered earlier on this queue, and last frame's history/statistics, must be visible.
         [enc barrierAfterQueueStages:kOutsideStages
@@ -1084,6 +1168,10 @@ bool Upscaler::encode(id<MTL4CommandBuffer> cmd, const FrameParams& fp) {
                        toTexture:copy.to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         }
         s.copies.clear();
+        if (s.clearReproj) {
+            [enc fillBuffer:s.reprojBuf range:NSMakeRange(0, s.reprojBuf.length) value:0];
+            s.clearReproj = false;
+        }
         [enc barrierAfterEncoderStages:MTLStageBlit
                    beforeEncoderStages:MTLStageDispatch
                      visibilityOptions:MTL4VisibilityOptionDevice];

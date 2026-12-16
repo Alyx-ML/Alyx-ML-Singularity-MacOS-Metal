@@ -11,7 +11,9 @@
  *   - critical sections: DeleteCriticalSection gives the host lock back, and the lock still excludes threads;
  *   - the Direct3D 9 shader translator with a small vertex shader;
  *   - the list of the module files that are not in the game folder (rt_system_file);
- *   - the x86 translator: tests/xlat_cases.py translates small x86 functions, and this program runs them. */
+ *   - the x86 translator: tests/xlat_cases.py translates small x86 functions, and this program runs them;
+ *   - the MTSR2.2 upscaler (tests/mtsr_tests.mm): its jitter, and an upscale on the GPU. This test needs a GPU in the
+ *     Metal 4 family. */
 #include "rt.h"
 #include "handles.h"
 #include "crt.h"
@@ -393,6 +395,10 @@ static void test_shader(void) {
     free(si.msl);
 }
 
+/* ---------------------------------------------------------------- the MTSR2.2 upscaler (tests/mtsr_tests.mm) */
+int mtsr_tests(void);
+static void test_mtsr(void) { failures += mtsr_tests(); }
+
 /* ---------------------------------------------------------------- module files outside the game folder */
 static void test_system_files(void) {
     static const char *names[] = {"PhysXLoader.dll", "PhysXCore.dll", "PhysXCooking.dll", "PhysXDevice.dll"};
@@ -438,6 +444,7 @@ int main(void) {
         {"shader translator", test_shader},
         {"module files outside the game folder", test_system_files},
         {"x86 translator", test_translator},
+        {"MTSR2.2 upscaler", test_mtsr},
     };
     setvbuf(stdout, NULL, _IOLBF, 0);   /* a fatal error ends the process without a flush of stdout */
     if (setenv("SING_PHYSX_DIR", "/test-system-folder", 1) != 0) { printf("setenv failed\n"); return 2; }

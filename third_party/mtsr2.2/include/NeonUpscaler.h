@@ -124,9 +124,14 @@ public:
     Upscaler& operator=(const Upscaler&) = delete;
 
 #ifdef __OBJC__
+    // Claude (85): may be called again (a new size or setting). The old buffers, textures and pipelines are
+    // held 2 s for frames still on the GPU, as on destruction, and residencySet() stays the same object, so
+    // a queue it is attached to needs nothing new. A render size above the display's is refused.
     bool init(id<MTLDevice> device, id<MTL4Compiler> compiler, const Config& cfg);
     // Claude: false: nothing was recorded and the output is unwritten (not initialised, a missing or
-    // too-small texture, or textures for a larger render size could not be made). The caller keeps the
+    // too-small texture, a texture that is not single-sample 2D with read use (inputs) or write use
+    // (output), or textures for a larger render size could not be made). A jitter or vector scale that
+    // is not a finite number makes the frame a reset. The caller keeps the
     // input and output textures resident on the queue; internal ones are in residencySet().
     bool encode(id<MTL4CommandBuffer> cmd, const FrameParams& fp);
     void attachResidency(id<MTL4CommandQueue> queue);

@@ -16,7 +16,12 @@ GEN     := build/gen
 OVERRIDE := build/Override
 OBJ     := build/obj
 CC      := clang
-ARCH    := -arch arm64 -mmacosx-version-min=27.0
+# the oldest macOS that the app runs on: the code and the MTSR2.2 shaders. The targets app and release stop when
+# LSMinimumSystemVersion of runtime/Info.plist or release/Info.plist is a different value (PLIST_MIN_CHECK).
+MACOS_MIN := 27.0
+PLIST_MIN_CHECK = @test "$$(plutil -extract LSMinimumSystemVersion raw $(1))" = "$(MACOS_MIN)" || \
+    { echo "LSMinimumSystemVersion of $(1) is not $(MACOS_MIN) (MACOS_MIN of the Makefile)."; exit 1; }
+ARCH    := -arch arm64 -mmacosx-version-min=$(MACOS_MIN)
 
 GEN_CFLAGS := $(ARCH) -O2 -std=gnu11 -ffp-contract=off -fno-math-errno -Iruntime -Wall \
               -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
@@ -73,6 +78,15 @@ $(LOG_USERS): $(LOG_STAMP)
 $(LOG_USERS): RT_CFLAGS += -DSING_LOGGING=$(LOGGING)
 $(OBJ)/rt/launcher.o: RT_OBJCFLAGS += -DSING_LOGGING=$(LOGGING)
 
+# The stamp file makes a change of MACOS_MIN compile all objects again, so that no object of an earlier minimum is
+# linked.
+MACOS_STAMP := $(OBJ)/macos-$(MACOS_MIN)
+$(MACOS_STAMP):
+	@mkdir -p $(OBJ)
+	@rm -f $(OBJ)/macos-*
+	@touch $@
+$(GEN_OBJ) $(RT_OBJ): $(MACOS_STAMP)
+
 $(OBJ)/rt/%.o: runtime/%.m runtime/*.h
 	@mkdir -p $(dir $@)
 	$(CC) $(RT_OBJCFLAGS) -c $< -o $@
@@ -90,18 +104,32 @@ MTSR_LIB := $(MTSR_DIR)/libNeonUpscaler.a
 MTSR_OBJ := $(OBJ)/mtsr2.2
 $(OBJ)/rt/d3d9_mtsr.o: $(MTSR_DIR)/include/NeonUpscaler.h
 $(OBJ)/rt/d3d9_mtsr.o: RT_CXXFLAGS += -I$(MTSR_DIR)/include
-# The flags of build.sh of MTSR2.2. -Wno-c23-extensions: NeonUpscaler.mm uses #embed for the shaders (a C23 feature that
-# clang also supports in C++23).
-mtsr:
-	@mkdir -p $(MTSR_OBJ)
-	xcrun -sdk macosx metal -std=metal4.1 -ffast-math -Werror -mmacosx-version-min=27.0 -c $(MTSR_DIR)/src/NeonUpscaler.metal -o $(MTSR_OBJ)/NeonUpscaler.air
-	xcrun -sdk macosx metallib $(MTSR_OBJ)/NeonUpscaler.air -o $(MTSR_OBJ)/NeonUpscaler.metallib
+# MTSR_COMPILE(dir): compile the source files of MTSR2.2 to dir/NeonUpscaler.o, with the flags of build.sh of MTSR2.2.
+# -Wno-c23-extensions: NeonUpscaler.mm uses #embed for the shaders (a C23 feature that clang also supports in C++23).
+define MTSR_COMPILE
+	@mkdir -p $(1)
+	xcrun -sdk macosx metal -std=metal4.1 -ffast-math -Werror -mmacosx-version-min=$(MACOS_MIN) -c $(MTSR_DIR)/src/NeonUpscaler.metal -o $(1)/NeonUpscaler.air
+	xcrun -sdk macosx metallib $(1)/NeonUpscaler.air -o $(1)/NeonUpscaler.metallib
 	$(CXX) $(ARCH) -std=c++23 -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-c23-extensions \
-	       -DNEON_METALLIB_FILE='"$(CURDIR)/$(MTSR_OBJ)/NeonUpscaler.metallib"' -c $(MTSR_DIR)/src/NeonUpscaler.mm -o $(MTSR_OBJ)/NeonUpscaler.o
+	       -DNEON_METALLIB_FILE='"$(CURDIR)/$(1)/NeonUpscaler.metallib"' -c $(MTSR_DIR)/src/NeonUpscaler.mm -o $(1)/NeonUpscaler.o
+endef
+mtsr:
+	$(call MTSR_COMPILE,$(MTSR_OBJ))
 	rm -f $(MTSR_LIB)
 	ar rcs $(MTSR_LIB) $(MTSR_OBJ)/NeonUpscaler.o
 
-.PHONY: mtsr
+# mtsr-check stops when libNeonUpscaler.a is not the compiled source files of third_party/mtsr2.2 (an edit of the
+# source files without "make mtsr", or the library of another minimum macOS). make release runs it.
+MTSR_CHECK := $(OBJ)/mtsr2.2-check
+mtsr-check:
+	rm -rf $(MTSR_CHECK)
+	$(call MTSR_COMPILE,$(MTSR_CHECK))
+	@mkdir -p $(MTSR_CHECK)/lib
+	@cd $(MTSR_CHECK)/lib && ar x "$(CURDIR)/$(MTSR_LIB)" NeonUpscaler.o
+	@cmp -s $(MTSR_CHECK)/NeonUpscaler.o $(MTSR_CHECK)/lib/NeonUpscaler.o || { echo "$(MTSR_LIB) is not the compiled source files of $(MTSR_DIR). Run \"make mtsr\" and commit the library."; exit 1; }
+	@echo "$(MTSR_LIB) is the compiled source files of $(MTSR_DIR)"
+
+.PHONY: mtsr mtsr-check
 
 build/libgame.a: $(GEN_OBJ)
 	@rm -f $@
@@ -138,6 +166,7 @@ GAME_SPLASH := $(GAME)/RvGame/Splash/PC/Splash.bmp
 app: build/Singularity runtime/Info.plist $(OVERRIDE)/RvGame/CookedPC/UI_SinglePlayer_SF.xxx
 	@test -f "$(GAME_ICON)" || { echo "The game folder has no $(GAME_ICON) (the icon of the GOG release)."; exit 1; }
 	@test -f "$(GAME_SPLASH)" || { echo "The game folder has no $(GAME_SPLASH) (the splash image of the game)."; exit 1; }
+	$(call PLIST_MIN_CHECK,runtime/Info.plist)
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS
 	cp build/Singularity $(APP)/Contents/MacOS/Singularity
@@ -162,7 +191,8 @@ clean:
 # the x86 translator. The tests need no game files and no translated game code. The test program links the runtime
 # without main.m, and with a copy of rt.c that writes no log. PYTHON must have the package capstone.
 TEST_OBJ := $(filter-out $(OBJ)/rt/main.o $(OBJ)/rt/rt.o,$(RT_OBJ)) $(OBJ)/test/rt.o $(OBJ)/test/rt_tests.o \
-            $(OBJ)/test/xlat_cases.o
+            $(OBJ)/test/xlat_cases.o $(OBJ)/test/mtsr_tests.o
+$(TEST_OBJ): $(MACOS_STAMP)
 $(OBJ)/test/rt.o: runtime/rt.c runtime/*.h
 	@mkdir -p $(dir $@)
 	$(CC) $(RT_CFLAGS) -DSING_LOGGING=0 -c $< -o $@
@@ -174,6 +204,9 @@ $(OBJ)/test/xlat_cases.c: tests/xlat_cases.py tools/xlat.py
 	"$(PYTHON)" tests/xlat_cases.py $@
 $(OBJ)/test/xlat_cases.o: $(OBJ)/test/xlat_cases.c tests/xlat_cases.h runtime/cpu.h
 	$(CC) $(GEN_CFLAGS) -Itests -c $< -o $@
+$(OBJ)/test/mtsr_tests.o: tests/mtsr_tests.mm runtime/*.h $(MTSR_DIR)/include/NeonUpscaler.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(RT_CXXFLAGS) -fobjc-arc -I$(MTSR_DIR)/include -c $< -o $@
 build/rt_tests: $(TEST_OBJ) $(MTSR_LIB)
 	$(CC) $(ARCH) -o $@ $(TEST_OBJ) $(MTSR_LIB) $(FRAMEWORKS) -lc++
 test: build/rt_tests
@@ -190,8 +223,10 @@ test: build/rt_tests
 RELEASE := build/release
 RELEASE_APP := $(RELEASE)/Singularity.app
 RELEASE_ZIP := $(RELEASE)/Singularity-Mac-ARM64.zip
-release: release/first_run.m release/Info.plist
+release: mtsr-check release/first_run.m release/Info.plist
 	@test -z "$$(git status --porcelain)" || { echo "The release needs a clean checkout. Commit or remove these files first:"; git status --short; exit 1; }
+	$(call PLIST_MIN_CHECK,release/Info.plist)
+	$(call PLIST_MIN_CHECK,runtime/Info.plist)
 	rm -rf $(RELEASE)
 	mkdir -p $(RELEASE_APP)/Contents/MacOS $(RELEASE_APP)/Contents/Resources/Source
 	$(CC) $(ARCH) -O2 -std=gnu11 -Wall -Wextra -fobjc-arc -o $(RELEASE_APP)/Contents/MacOS/Singularity release/first_run.m -framework Cocoa
