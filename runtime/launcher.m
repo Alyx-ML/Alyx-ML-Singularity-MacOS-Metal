@@ -59,7 +59,7 @@ static const setting_text graphics_rows[] = {
      NAMES, {"Off", "MetalFX", "MetalFX Quality", "MetalFX Balanced", "MetalFX Performance",
              "MTSR", "MTSR Quality", "MTSR Balanced", "MTSR Performance"}},
     {S_sharpen, "Sharpening", "Sharpens the MetalFX or MTSR image.", NAMES, {"Off", "Low", "Medium", "High"}},
-    {S_fg, "Frame Generation", "MetalFX makes one more frame between two frames. It needs macOS 26.", NAMES, {"Off", "On"}},
+    {S_fg, "Frame Generation", "MetalFX makes one more frame between two frames. It needs macOS 27.", NAMES, {"Off", "On"}},
     {S_ao, "Ambient Occlusion", "Darker corners and contact areas. Ray Traced uses the scene geometry.", NAMES,
      {"Off", "Low", "Medium", "High", "Ray Traced"}},
     {S_gi, "Global Illumination", "Light that bounces off lit surfaces onto surfaces near them. Ray Traced needs an M3 or later.",

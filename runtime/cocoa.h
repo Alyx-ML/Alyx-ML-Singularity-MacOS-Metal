@@ -29,14 +29,15 @@ void cocoa_set_virtual_screen(int w, int h);   /* emulated primary display mode 
 void cocoa_primary_px(int *w, int *h);         /* native primary display size in pixels */
 /* modal alert; returns the index of the pressed button (0 = first) */
 int  cocoa_alert(const char *title, const char *text, int critical, int nbuttons, const char *const *buttons);
+/* the same alert with one button, without a wait: the caller goes on, and the alert opens on the main thread */
+void cocoa_notice(const char *title, const char *text);
 char *cocoa_clipboard_text(void);              /* malloc'd UTF-8 text on the pasteboard, or NULL */
 void cocoa_clipboard_set_text(const char *utf8);
 void cocoa_clipboard_clear(void);
 
 void cocoa_cursor_pos(int *x, int *y);
 void cocoa_set_cursor_pos(int x, int y);
-void cocoa_cursor_visible(int visible);
-void cocoa_cursor_clip(int on, int l, int t, int r, int b);   /* keep the cursor inside a screen rect */
+void cocoa_pointer_update(void);               /* apply the state of pointer.h to the Mac pointer */
 void *cocoa_cursor_system(int id);             /* NSCursor for an IDC_* resource id (retained), NULL if none */
 void *cocoa_cursor_new(const uint8_t *bgra, int w, int h, int hx, int hy);   /* custom cursor from a BGRA image (retained) */
 void cocoa_cursor_set(void *cursor, int blank);   /* NULL = system arrow; blank = no cursor image */

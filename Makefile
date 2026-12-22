@@ -20,7 +20,12 @@ CC      := clang
 # LSMinimumSystemVersion of runtime/Info.plist or release/Info.plist is a different value (PLIST_MIN_CHECK).
 MACOS_MIN := 27.0
 PLIST_MIN_CHECK = @test "$$(plutil -extract LSMinimumSystemVersion raw $(1))" = "$(MACOS_MIN)" || \
-    { echo "LSMinimumSystemVersion of $(1) is not $(MACOS_MIN) (MACOS_MIN of the Makefile)."; exit 1; }
+    { echo "Error: LSMinimumSystemVersion of $(1) is not $(MACOS_MIN) (MACOS_MIN of the Makefile)."; exit 1; }
+# the macOS version in the texts for the player: each "macOS <number>" of these files must be the version of MACOS_MIN.
+# The targets app and release run this check too.
+MACOS_TEXTS := README.md runtime/launcher.m release/first_run.m install.sh
+MACOS_TEXT_CHECK = @! grep -nE 'macOS [0-9]+' $(MACOS_TEXTS) | grep -vE 'macOS $(basename $(MACOS_MIN))([^0-9]|$$)' || \
+    { echo "Error: the lines above name a macOS version that is not $(basename $(MACOS_MIN)) (MACOS_MIN of the Makefile)."; exit 1; }
 ARCH    := -arch arm64 -mmacosx-version-min=$(MACOS_MIN)
 
 GEN_CFLAGS := $(ARCH) -O2 -std=gnu11 -ffp-contract=off -fno-math-errno -Iruntime -Wall \
@@ -163,10 +168,13 @@ genobj: $(GEN_OBJ)
 APP := build/Singularity.app
 GAME_ICON := $(GAME)/goggame-1207659239.ico
 GAME_SPLASH := $(GAME)/RvGame/Splash/PC/Splash.bmp
-app: build/Singularity runtime/Info.plist $(OVERRIDE)/RvGame/CookedPC/UI_SinglePlayer_SF.xxx
-	@test -f "$(GAME_ICON)" || { echo "The game folder has no $(GAME_ICON) (the icon of the GOG release)."; exit 1; }
-	@test -f "$(GAME_SPLASH)" || { echo "The game folder has no $(GAME_SPLASH) (the splash image of the game)."; exit 1; }
+# the first prerequisite of app: the problems that need no build stop make before the long compile
+app-check:
+	@test -f "$(GAME_ICON)" || { echo "Error: the file $(GAME_ICON) (the icon of the GOG release) does not exist."; exit 1; }
+	@test -f "$(GAME_SPLASH)" || { echo "Error: the file $(GAME_SPLASH) (the splash image of the game) does not exist."; exit 1; }
 	$(call PLIST_MIN_CHECK,runtime/Info.plist)
+	$(MACOS_TEXT_CHECK)
+app: app-check build/Singularity runtime/Info.plist $(OVERRIDE)/RvGame/CookedPC/UI_SinglePlayer_SF.xxx
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS
 	cp build/Singularity $(APP)/Contents/MacOS/Singularity
@@ -185,9 +193,9 @@ endif
 clean:
 	rm -rf $(OBJ) build/libgame.a build/Singularity build/Singularity.app build/AppIcon.png build/rt_tests
 
-.PHONY: all gen genobj app clean
+.PHONY: all gen genobj app app-check clean
 
-# Automated tests (make test): tests/rt_tests.c tests the runtime, and tests/xlat_cases.py makes its test cases of
+# Automated tests (make test): test-install tests the installer checks, tests/rt_tests.c tests the runtime, and tests/xlat_cases.py makes its test cases of
 # the x86 translator. The tests need no game files and no translated game code. The test program links the runtime
 # without main.m, and with a copy of rt.c that writes no log. PYTHON must have the package capstone.
 TEST_OBJ := $(filter-out $(OBJ)/rt/main.o $(OBJ)/rt/rt.o,$(RT_OBJ)) $(OBJ)/test/rt.o $(OBJ)/test/rt_tests.o \
@@ -209,10 +217,22 @@ $(OBJ)/test/mtsr_tests.o: tests/mtsr_tests.mm runtime/*.h $(MTSR_DIR)/include/Ne
 	$(CXX) $(RT_CXXFLAGS) -fobjc-arc -I$(MTSR_DIR)/include -c $< -o $@
 build/rt_tests: $(TEST_OBJ) $(MTSR_LIB)
 	$(CC) $(ARCH) -o $@ $(TEST_OBJ) $(MTSR_LIB) $(FRAMEWORKS) -lc++
-test: build/rt_tests
+test: test-install build/rt_tests
 	build/rt_tests
 
-.PHONY: test
+# the checks that must stop before the long build: a missing destination (install.sh) and a game folder without the icon
+# and the splash image (app-check). Each one must fail with a line that starts with "Error:", before any build step.
+# MUST_FAIL(command, name, text of the error)
+MUST_FAIL = @if out="$$($(1) 2>&1)"; then echo "FAILED  $(2): no error"; exit 1; fi; \
+    case "$$out" in *"==> "*) echo "FAILED  $(2): a step started"; exit 1;; esac; \
+    printf '%s\n' "$$out" | grep -q '^Error: .*$(3)' || { echo "FAILED  $(2): $$out"; exit 1; }; echo "ok      $(2)"
+test-install:
+	$(call MUST_FAIL,bash install.sh --dest /nonexistent-destination /nonexistent-game,installer: missing destination,/nonexistent-destination)
+	$(call MUST_FAIL,$(MAKE) app-check GAME=/nonexistent-game,app: missing game icon,goggame)
+	$(MACOS_TEXT_CHECK)
+	@echo "ok      macOS version in the texts"
+
+.PHONY: test test-install
 
 # The app of a GitHub release (release/first_run.m): no game code and no game files, only the source code of this
 # repository (git ls-files) in Contents/Resources/Source. On the first start it asks for the game folder of the player
@@ -223,10 +243,19 @@ test: build/rt_tests
 RELEASE := build/release
 RELEASE_APP := $(RELEASE)/Singularity.app
 RELEASE_ZIP := $(RELEASE)/Singularity-Mac-ARM64.zip
+# RELEASE_PACK(dir): make the zip file of dir/Singularity.app. Without --norsrc and --noextattr, ditto writes the extended
+# attributes of macOS as files with the name ._*. The command unzip extracts these files into the app, and its signature
+# is then broken. The test extracts the zip file with unzip to dir/unzip-test and checks the signature.
+define RELEASE_PACK
+	cd $(1) && ditto -c -k --norsrc --noextattr --keepParent Singularity.app Singularity-Mac-ARM64.zip
+	unzip -q $(1)/Singularity-Mac-ARM64.zip -d $(1)/unzip-test
+	@codesign --verify --deep --strict $(1)/unzip-test/Singularity.app || { echo "Error: the signature of the app is broken after unzip."; exit 1; }
+endef
 release: mtsr-check release/first_run.m release/Info.plist
 	@test -z "$$(git status --porcelain)" || { echo "The release needs a clean checkout. Commit or remove these files first:"; git status --short; exit 1; }
 	$(call PLIST_MIN_CHECK,release/Info.plist)
 	$(call PLIST_MIN_CHECK,runtime/Info.plist)
+	$(MACOS_TEXT_CHECK)
 	rm -rf $(RELEASE)
 	mkdir -p $(RELEASE_APP)/Contents/MacOS $(RELEASE_APP)/Contents/Resources/Source
 	$(CC) $(ARCH) -O2 -std=gnu11 -Wall -Wextra -fobjc-arc -o $(RELEASE_APP)/Contents/MacOS/Singularity release/first_run.m -framework Cocoa
@@ -237,6 +266,6 @@ release: mtsr-check release/first_run.m release/Info.plist
 	@test -f $(RELEASE_APP)/Contents/Resources/Source/$(MTSR_LIB) || { echo "The source code of the release has no $(MTSR_LIB). The file is not in git."; exit 1; }
 	plutil -lint $(RELEASE_APP)/Contents/Info.plist
 	codesign --force --sign - $(RELEASE_APP)
-	cd $(RELEASE) && ditto -c -k --keepParent Singularity.app Singularity-Mac-ARM64.zip
+	$(call RELEASE_PACK,$(RELEASE))
 
 .PHONY: release

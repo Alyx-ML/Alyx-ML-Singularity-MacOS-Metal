@@ -11,6 +11,7 @@
  * Ported from Recomp-Framework/runtime/window.c to the 32-bit guest. */
 #include "rt.h"
 #include "cocoa.h"
+#include "pointer.h"
 #include "user32.h"
 #include <pthread.h>
 #include <strings.h>
@@ -371,7 +372,12 @@ STDCALL(user32, PostThreadMessageW, 4) {
 int win_post_thread(uint32_t tid, uint32_t msg, uint32_t wp, uint32_t lp) { return rt_thread_exists(tid) ? post(tid, 0, msg, wp, lp) : 0; }
 
 /* messages from AppKit (main thread) */
+static int32_t clip_rect[4]; static int clip_on;   /* ClipCursor */
 void win_from_cocoa(uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (msg == WM_ACTIVATEAPP && !wp) {   /* the clip ends when another app is active; the game then sets it again */
+        clip_on = 0;
+        pointer_set_clip(0, 0, 0, 0, 0);
+    }
     if (!h) {   /* application-wide: every top-level window */
         for (int i = 0; i < MAXW; i++) if (wins[i] && toplevel(wins[i])) post(wins[i]->tid, wins[i]->hwnd, msg, wp, lp);
         return;
@@ -858,18 +864,21 @@ STDCALL(user32, ReleaseCapture, 0) {
 /* ---------------- cursor ---------------- */
 static int cursor_count;
 static void apply_cursor(uint32_t h) {
-    if (h == g_cursor) return;
+    static int set;   /* the first SetCursor(NULL) is a change too: macOS shows its arrow until then */
+    if (h == g_cursor && set) return;
+    set = 1;
     g_cursor = h;
-    if (!rt_headless) cocoa_cursor_set(user32_cursor_native(h), h == 0);
+    pointer_set_image(h == 0);
+    if (!rt_headless) { cocoa_cursor_set(user32_cursor_native(h), h == 0); cocoa_pointer_update(); }
 }
 STDCALL(user32, SetCursor, 1) { uint32_t prev = g_cursor; apply_cursor(ARG(0)); return prev; }
 /* ShowCursor(show) -> new display counter; the cursor is hidden while it is negative */
 STDCALL(user32, ShowCursor, 1) {
     int before = cursor_count;
     cursor_count += ARG(0) ? 1 : -1;
-    if (!rt_headless) {
-        if (before >= 0 && cursor_count < 0) cocoa_cursor_visible(0);
-        if (before < 0 && cursor_count >= 0) cocoa_cursor_visible(1);
+    if ((before < 0) != (cursor_count < 0)) {
+        pointer_set_shown(cursor_count >= 0);
+        if (!rt_headless) cocoa_pointer_update();
     }
     return (uint32_t)cursor_count;
 }
@@ -903,11 +912,11 @@ STDCALL(user32, GetCursorInfo, 1) {
     wr32(p + 4, cursor_count >= 0 ? 1 : 0); wr32(p + 8, g_cursor); wr32(p + 12, (uint32_t)x); wr32(p + 16, (uint32_t)y);
     return 1;
 }
-static int32_t clip_rect[4]; static int clip_on;
 STDCALL(user32, ClipCursor, 1) {
     clip_on = ARG(0) != 0;
     if (clip_on) for (int i = 0; i < 4; i++) clip_rect[i] = (int32_t)rd32(ARG(0) + 4u * (uint32_t)i);
-    if (!rt_headless) cocoa_cursor_clip(clip_on, clip_rect[0], clip_rect[1], clip_rect[2], clip_rect[3]);
+    pointer_set_clip(clip_on, clip_rect[0], clip_rect[1], clip_rect[2], clip_rect[3]);
+    if (!rt_headless) cocoa_pointer_update();
     return 1;
 }
 STDCALL(user32, GetClipCursor, 1) {

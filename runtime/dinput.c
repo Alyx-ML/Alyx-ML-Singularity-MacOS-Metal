@@ -8,11 +8,12 @@
 #include "rt.h"
 #include "handles.h"
 #include "cocoa.h"
+#include "pointer.h"
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <CoreGraphics/CoreGraphics.h>
 
 extern bool rt_headless;
 
@@ -100,10 +101,10 @@ void di_mouse_button(int b, int down) {
 }
 static void set_mouse_capture(int on) {
     static int captured;
-    if (on == captured || rt_headless) { captured = on; return; }
+    if (on == captured) return;
     captured = on;
-    CGAssociateMouseAndMouseCursorPosition(!on);
-    cocoa_cursor_visible(!on);
+    pointer_set_exclusive(on);
+    if (!rt_headless) cocoa_pointer_update();
 }
 /* the app became active or inactive: foreground devices lose their acquisition */
 void di_app_active(int active) {

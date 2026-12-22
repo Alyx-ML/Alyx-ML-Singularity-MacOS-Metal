@@ -28,6 +28,7 @@
 #include "d3d9_internal.h"
 #include "d3d9_prelude.h"
 #include "rt_enh.h"
+#include "graphics_error.h"
 #include <errno.h>
 #include <math.h>
 #include <mach/mach_time.h>
@@ -799,7 +800,9 @@ static void commit(Device *d) {
     int timing = gpt.on;
     [d->cmd addCompletedHandler:^(M4Cmd *cb) {
         if (cb.status == MTLCommandBufferStatusError)
-            rt_log("[d3d9] GPU command buffer %llu failed: %s", (unsigned long long)s, cb.error.localizedDescription.UTF8String);
+            rt_graphics_error("The graphics processor could not draw a part of the picture. If you see this message again, select "
+                              "lower values on the Enhancements page.", "[d3d9] GPU command buffer %llu failed: %s",
+                              (unsigned long long)s, cb.error ? cb.error.localizedDescription.UTF8String : "no error text");
         else if (timing) gpt_interval(cb);
         pthread_mutex_lock(&sy->mu);
         if (s > sy->done) __atomic_store_n(&sy->done, s, __ATOMIC_RELEASE);
@@ -6424,23 +6427,38 @@ static uint32_t ms_counts(id<MTLDevice> dev, uint32_t *out) {
     for (int i = 0; i < 4; i++) if ([dev supportsTextureSampleCount:cand[i]]) out[n++] = cand[i];
     return n;
 }
-// display modes: common sizes that fit the screen, and the screen itself (X8R8G8B8, 60 Hz)
-#define MAX_MODES 32
-static uint32_t mode_list(uint32_t (*m)[2]) {
+// Display modes (X8R8G8B8, 60 Hz): common sizes that fit the screen, the largest 16:10 and 16:9 sizes that fit, and the
+// screen itself. The largest sizes fill the width of a MacBook screen, whose own shape is not 16:10. The list is in the
+// order of the width, then of the height, without doubles.
+#define MAX_MODES D3D9_MAX_MODES
+static void mode_add(uint32_t (*m)[2], uint32_t *n, uint32_t w, uint32_t h) {
+    uint32_t i = 0;
+    while (i < *n && (m[i][0] < w || (m[i][0] == w && m[i][1] < h))) i++;
+    if ((i < *n && m[i][0] == w && m[i][1] == h) || *n == MAX_MODES) return;
+    memmove(m + i + 1, m + i, (*n - i) * sizeof *m);
+    m[i][0] = w; m[i][1] = h; (*n)++;
+}
+uint32_t d3d9_display_modes(uint32_t sw, uint32_t sh, uint32_t (*m)[2]) {
     static const uint16_t std[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 768}, {1280, 800},
                                       {1280, 960}, {1280, 1024}, {1360, 768}, {1366, 768}, {1440, 900}, {1600, 900}, {1600, 1200},
-                                      {1680, 1050}, {1920, 1080}, {1920, 1200}, {2560, 1440}, {2560, 1600}};
+                                      {1680, 1050}, {1920, 1080}, {1920, 1200}, {2560, 1440}, {2560, 1600}, {2880, 1800},
+                                      {3200, 1800}, {3840, 2160}, {3840, 2400}, {5120, 2880}};
+    static const uint32_t shape[][2] = {{8, 5}, {16, 9}};
+    uint32_t n = 0;
+    if (!sw || !sh) return 0;
+    mode_add(m, &n, sw, sh);
+    for (size_t i = 0; i < sizeof shape / sizeof shape[0]; i++) {
+        uint32_t kw = sw / shape[i][0], kh = sh / shape[i][1], k = kw < kh ? kw : kh;
+        if (k * shape[i][0] >= 640) mode_add(m, &n, k * shape[i][0], k * shape[i][1]);
+    }
+    for (size_t i = 0; i < sizeof std / sizeof std[0]; i++)
+        if (std[i][0] <= sw && std[i][1] <= sh) mode_add(m, &n, std[i][0], std[i][1]);
+    return n;
+}
+static uint32_t mode_list(uint32_t (*m)[2]) {
     int sw = 0, sh = 0;
     rt_cocoa_screen_size(&sw, &sh);
-    uint32_t n = 0;
-    int native = 0;
-    for (size_t i = 0; i < sizeof std / sizeof std[0] && n < MAX_MODES - 1; i++) {
-        if (std[i][0] > sw || std[i][1] > sh) continue;
-        if (std[i][0] == sw && std[i][1] == sh) native = 1;
-        m[n][0] = std[i][0]; m[n][1] = std[i][1]; n++;
-    }
-    if (!native && sw > 0 && sh > 0) { m[n][0] = (uint32_t)sw; m[n][1] = (uint32_t)sh; n++; }
-    return n;
+    return sw > 0 && sh > 0 ? d3d9_display_modes((uint32_t)sw, (uint32_t)sh, m) : 0;
 }
 static void fill_caps(uint32_t p, uint32_t type) {
     uint8_t c[304]; memset(c, 0, sizeof c);
@@ -6691,7 +6709,7 @@ static int dev_init_metal(Device *d) {
     sl_start(d->mtl);
     // Metal 4 (mtl4.h): GPUs of the Metal 4 family
     d->queue = [[M4Queue alloc] initWithDevice:d->mtl maxCommandBufferCount:64];
-    if (!d->queue) { rt_log("[d3d9] the GPU (%s) has no Metal 4 command queue (Metal 4 needs an Apple M1 or later)", d->mtl.name.UTF8String); return 0; }
+    if (!d->queue) { rt_graphics_error("The game cannot draw on this Mac. It needs an Apple M1 or later.", "[d3d9] the GPU (%s) has no Metal 4 command queue (Metal 4 needs an Apple M1 or later)", d->mtl.name.UTF8String); return 0; }
     d->sy = calloc(1, sizeof *d->sy);
     if (!d->sy) { rt_log("[d3d9] out of memory for the GPU completion state"); return 0; }
     pthread_mutex_init(&d->sy->mu, NULL);

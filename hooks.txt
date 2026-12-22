@@ -11,3 +11,6 @@ f207b8 sing_enh_translate_hook
 # The display name of a gamepad key (0xf17090), after Localize("Keyboard", "ButtonN", "RvGame"): [esp+8] holds the
 # key (TCHAR *), [ebp-0x20] the result (FString, "Pad N").
 f17177 sing_enh_pad_name_hook
+# The label of a display mode for the list of resolutions (0xf0ad70), before the comparison with the 5 shapes at
+# [ebp-0x7c]: [ebp-0x14] holds width / height x 100, [ebp+0xc] the width, [ebp+0x10] the height.
+f0af30 sing_enh_shape_hook

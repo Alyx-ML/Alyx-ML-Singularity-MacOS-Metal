@@ -34,6 +34,7 @@
 #include "handles.h"
 #include "rt_enh.h"
 #include "sing_settings.h"
+#include "user32.h"
 #include <errno.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -354,6 +355,29 @@ void sing_enh_fov_hook(CPU *c) {
     double nf = 2.0 * atan(t) * 180.0 / M_PI;
     if (nf > 170.0) nf = 170.0;
     wrf(a, (float)nf);
+}
+
+/* ---- the resolution list ---- */
+/* The game's list of resolutions (0xf0b0a0) drops each display mode for which 0xf0ad70 finds no shape. That function
+ * compares width / height x 100 with the shapes 4:3, 5:4, 16:9, 5:3 and 16:10: the 5 entries {float shape, FString label}
+ * at [ebp-0x7c]. The screens of the MacBooks and the 21:9 screens have none of these shapes, so the game did not offer
+ * the full size of the screen. sing_enh_shape_hook runs at 0xf0af30 (hooks.txt), before the comparison. [ebp-0x14]
+ * holds width / height x 100, [ebp+0xc] the width and [ebp+0x10] the height. For the size of the screen itself, the hook
+ * changes the value to the nearest shape of the game, and the size gets the label of that shape. */
+#define SHAPES 5
+void sing_enh_screen_shape(uint32_t ebp, int screen_w, int screen_h) {
+    if ((int32_t)rd32(ebp + 0xc) != screen_w || (int32_t)rd32(ebp + 0x10) != screen_h) return;
+    float value = rdf(ebp - 0x14), best = 0.0f;
+    for (uint32_t i = 0; i < SHAPES; i++) {
+        float shape = rdf(ebp - 0x7c + 16 * i) * 100.0f;
+        if (i == 0 || fabsf(shape - value) < fabsf(best - value)) best = shape;
+    }
+    wrf(ebp - 0x14, best);
+}
+void sing_enh_shape_hook(CPU *c) {
+    int w, h;
+    display_native_size(&w, &h);
+    sing_enh_screen_shape(c->ebp, w, h);
 }
 
 /* ---- controller button names ---- */

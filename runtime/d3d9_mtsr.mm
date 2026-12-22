@@ -1,6 +1,7 @@
 // MTSR2.2 temporal anti-aliasing and upscaling of the scene (d3d9_mtsr.h). Objective-C++ (ARC): NeonUpscaler.h takes
 // the Metal objects as id<...> (third_party/mtsr2.2/libNeonUpscaler.a holds the code and the shaders of MTSR2.2).
 #import "d3d9_mtsr.h"
+#include "graphics_error.h"
 #include <NeonUpscaler.h>
 #include <cmath>
 #include <memory>
@@ -54,7 +55,7 @@ id<MTLTexture> d3d9_mtsr_run(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color,
         g_box = nil;
         id<MTL4Compiler> comp = m4_compiler(dev);
         if (!comp) {
-            rt_log("[d3d9] MTSR2.2: no Metal 4 compiler; the scene has no anti-aliasing");
+            rt_graphics_error(RT_NO_AA, "[d3d9] MTSR2.2: no Metal 4 compiler; the scene has no anti-aliasing");
             g_failed = {iw, ih, ow, oh, 1};
             return nil;
         }
@@ -72,7 +73,7 @@ id<MTLTexture> d3d9_mtsr_run(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color,
         c.sharpness = sharpness;
         auto up = std::make_unique<neon::Upscaler>();
         if (!up->init(dev, comp, c)) {   // the cause is on stderr (MTSR2.2 writes it)
-            rt_log("[d3d9] MTSR2.2 did not start for %lux%lu -> %lux%lu (the GPU is not in the Metal 4 family, or its shaders, "
+            rt_graphics_error(RT_NO_AA, "[d3d9] MTSR2.2 did not start for %lux%lu -> %lux%lu (the GPU is not in the Metal 4 family, or its shaders, "
                    "pipeline states, textures, buffers or argument tables were not made); the scene has no anti-aliasing",
                    (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh);
             g_failed = {iw, ih, ow, oh, 1};
@@ -84,7 +85,7 @@ id<MTLTexture> d3d9_mtsr_run(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color,
         td.storageMode = MTLStorageModePrivate;
         id<MTLTexture> out = [dev newTextureWithDescriptor:td];
         if (!out) {
-            rt_log("[d3d9] MTSR2.2: Metal did not make the output texture (%lux%lu); the scene has no anti-aliasing",
+            rt_graphics_error(RT_NO_AA, "[d3d9] MTSR2.2: Metal did not make the output texture (%lux%lu); the scene has no anti-aliasing",
                    (unsigned long)ow, (unsigned long)oh);
             g_failed = {iw, ih, ow, oh, 1};
             return nil;
@@ -125,7 +126,7 @@ id<MTLTexture> d3d9_mtsr_run(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color,
     // false: MTSR2.2 skipped the frame and did not write its output (a missing or too small texture, or no memory for
     // its render-size textures)
     if (!b->up->encode([cb external], fp)) {
-        if (!g_logged_skip) rt_log("[d3d9] MTSR2.2 skipped a frame (%lux%lu -> %lux%lu): its inputs are not usable, or Metal did "
+        if (!g_logged_skip) rt_graphics_error(NULL, "[d3d9] MTSR2.2 skipped a frame (%lux%lu -> %lux%lu): its inputs are not usable, or Metal did "
                                    "not make its textures; such frames have no anti-aliasing", (unsigned long)iw,
                                    (unsigned long)ih, (unsigned long)ow, (unsigned long)oh);
         g_logged_skip = 1;

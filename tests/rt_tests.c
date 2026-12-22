@@ -12,19 +12,28 @@
  *   - the Direct3D 9 shader translator with a small vertex shader;
  *   - the list of the module files that are not in the game folder (rt_system_file);
  *   - the x86 translator: tests/xlat_cases.py translates small x86 functions, and this program runs them;
+ *   - the mouse: the camera gets each movement also at the edges of a picture with black bars, and the Mac pointer is
+ *     hidden while the game shows none (pointer.h), with the user32 and DirectInput calls that the game makes;
+ *   - the display modes: the resolution list of the game keeps the full width of each Mac screen (d3d9_display_modes and
+ *     sing_enh_screen_shape);
+ *   - graphics failures: a build without a log writes GraphicsErrors.txt, and the player gets one message;
  *   - the MTSR2.2 upscaler (tests/mtsr_tests.mm): its jitter, and an upscale on the GPU. This test needs a GPU in the
  *     Metal 4 family. */
 #include "rt.h"
 #include "handles.h"
 #include "crt.h"
 #include "d3d9_internal.h"
+#include "pointer.h"
+#include "cocoa.h"
 #include "xlat_cases.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -54,6 +63,14 @@ void I_kernel32_InitializeCriticalSection(CPU *restrict c);
 void I_kernel32_DeleteCriticalSection(CPU *restrict c);
 void I_kernel32_EnterCriticalSection(CPU *restrict c);
 void I_kernel32_LeaveCriticalSection(CPU *restrict c);
+
+/* user32 and dinput8 functions of the runtime (window.c, dinput.c) */
+void I_user32_SetCursor(CPU *restrict c);
+void I_user32_ShowCursor(CPU *restrict c);
+void I_user32_ClipCursor(CPU *restrict c);
+void I_dinput8_DirectInput8Create(CPU *restrict c);
+void sing_enh_screen_shape(uint32_t ebp, int screen_w, int screen_h);   /* sing_enh.c */
+int mtsr_start_failure(void);                                          /* tests/mtsr_tests.mm */
 
 static int failures;
 #define CHECK(cond) \
@@ -395,6 +412,176 @@ static void test_shader(void) {
     free(si.msl);
 }
 
+/* ---------------------------------------------------------------- the mouse */
+/* Call method `index` of the guest COM object obj. */
+static uint32_t method(uint32_t obj, int index, int nargs, const uint32_t *args) {
+    uint32_t a[8] = {obj};
+    for (int k = 0; k < nargs; k++) a[k + 1] = args[k];
+    return rt_invoke(&rt_current()->cpu, rd32(rd32(obj) + 4u * (uint32_t)index), nargs + 1, a);
+}
+/* The mouse device of the game: GUID_SysMouse, relative axes, 256 buffered events, cooperative level 6 (not exclusive,
+ * foreground). */
+static uint32_t shared_mouse(void) {
+    static const uint32_t guid[4] = {0x6F1D2B60, 0x11CFD5A0, 0x4544C7BF, 0x00005453};
+    uint32_t p = gcalloc(256), iid = p, out = p + 16, sys = p + 32, fmt = p + 48, objs = p + 80, prop = p + 128;
+    wr32(iid, 0xBF798031u);
+    CHECK(call(I_dinput8_DirectInput8Create, 5, (uint32_t[]){0, 0x800, iid, out, 0}) == 0);
+    uint32_t di = rd32(out);
+    for (uint32_t k = 0; k < 4; k++) wr32(sys + 4 * k, guid[k]);
+    CHECK(method(di, 3, 3, (uint32_t[]){sys, out, 0}) == 0);   /* CreateDevice */
+    uint32_t dev = rd32(out);
+    wr32(fmt, 24); wr32(fmt + 4, 16); wr32(fmt + 8, 2); wr32(fmt + 12, 12); wr32(fmt + 16, 3); wr32(fmt + 20, objs);
+    for (uint32_t k = 0; k < 3; k++) { wr32(objs + 16 * k + 4, 4 * k); wr32(objs + 16 * k + 8, 3 | k << 8); }
+    CHECK(method(dev, 11, 1, (uint32_t[]){fmt}) == 0);         /* SetDataFormat */
+    CHECK(method(dev, 13, 2, (uint32_t[]){0, 6}) == 0);        /* SetCooperativeLevel */
+    wr32(prop, 20); wr32(prop + 4, 16); wr32(prop + 16, 256);
+    CHECK(method(dev, 6, 2, (uint32_t[]){1, prop}) == 0);      /* SetProperty(DIPROP_BUFFERSIZE) */
+    CHECK(method(dev, 7, 0, NULL) == 0);                       /* Acquire */
+    return dev;
+}
+/* The sum of the camera movement that the game reads (GetDeviceData). */
+static void read_mouse(uint32_t dev, int *x, int *y) {
+    static uint32_t p;
+    if (!p) p = gcalloc(20 * 256 + 4);
+    uint32_t count = p + 20 * 256;
+    do {
+        wr32(count, 256);
+        CHECK(method(dev, 10, 4, (uint32_t[]){20, p, count, 0}) == 0);
+        for (uint32_t k = 0; k < rd32(count); k++) *(rd32(p + 20 * k) == 0 ? x : y) += (int)rd32(p + 20 * k + 4);
+    } while (rd32(count) == 256);
+}
+/* A Mac with a screen of w x h points and a picture of pw x ph guest pixels in its middle, as macOS moves the pointer:
+ * the pointer stays on the screen, and the distance of a jump goes into the next movement. */
+static struct { double w, h, x, y, jx, jy; } mac;
+static void mac_jump(double x, double y) {
+    pointer_jumped(x - mac.x, y - mac.y);
+    mac.jx += x - mac.x; mac.jy += y - mac.y;
+    mac.x = x; mac.y = y;
+}
+/* One movement of the mouse, with the steps of cocoa.m (moved:, cocoa_pointer_update). */
+static void mac_move(double dx, double dy, double k, double ox, double oy) {
+    int px, py, held = pointer_held(&px, &py);
+    if (!held) {
+        mac.x = fmin(fmax(mac.x + dx, 0), mac.w - 1); mac.y = fmin(fmax(mac.y + dy, 0), mac.h - 1);
+    }
+    int mx, my;
+    pointer_moved(dx + mac.jx, dy + mac.jy, 1.0, k, &mx, &my);
+    mac.jx = mac.jy = 0;
+    di_mouse_move(mx, my);
+    if (held) return;
+    px = (int)lround((mac.x - ox) * k); py = (int)lround((mac.y - oy) * k);
+    if (pointer_clamp(&px, &py)) mac_jump(ox + px / k, oy + py / k);
+}
+static void test_mouse(void) {
+    uint32_t dev = shared_mouse(), rect = gcalloc(16);
+    /* a picture of 2560x1440 on a 21:9 screen (bars left and right) and of 1920x1080 on a 16:10 screen (bars above and
+     * below), both with 1 guest pixel per point */
+    static const struct { double w, h; int pw, ph; } scr[] = {{3440, 1440, 2560, 1440}, {1920, 1200, 1920, 1080}};
+    for (int s = 0; s < 2; s++) {
+        double ox = (scr[s].w - scr[s].pw) / 2, oy = (scr[s].h - scr[s].ph) / 2;
+        wr32(rect, 0); wr32(rect + 4, 0); wr32(rect + 8, (uint32_t)scr[s].pw); wr32(rect + 12, (uint32_t)scr[s].ph);
+        for (int play = 0; play < 2; play++) {   /* 0: the game shows a pointer image; 1: it shows none */
+            pointer_hold(0, 0, 0);
+            pointer_set_active(1);
+            call1(I_user32_SetCursor, play ? 0 : 1);
+            CHECK(call1(I_user32_ClipCursor, rect) == 1);
+            CHECK(pointer_wants_hidden() == play);
+            CHECK(pointer_wants_hold() == play);
+            mac.w = scr[s].w; mac.h = scr[s].h; mac.x = mac.w / 2; mac.y = mac.h / 2; mac.jx = mac.jy = 0;
+            if (play) pointer_hold(1, scr[s].pw / 2, scr[s].ph / 2);
+            /* far past each edge, and one step back */
+            static const int dir[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (int d = 0; d < 4; d++) {
+                int x = 0, y = 0;
+                for (int k = 0; k < 200; k++) mac_move(37 * dir[d][0], 37 * dir[d][1], 1.0, ox, oy);
+                mac_move(-5 * dir[d][0], -5 * dir[d][1], 1.0, ox, oy);
+                read_mouse(dev, &x, &y);
+                CHECK(x == (200 * 37 - 5) * dir[d][0]);
+                CHECK(y == (200 * 37 - 5) * dir[d][1]);
+                int px, py;
+                if (pointer_held(&px, &py)) {   /* the game's own pointer stays inside the picture */
+                    CHECK(px >= 0 && px < scr[s].pw && py >= 0 && py < scr[s].ph);
+                    if (dir[d][0] > 0) CHECK(px == scr[s].pw - 1 - 5);
+                }
+            }
+        }
+    }
+    /* another app or an alert is in front: the pointer is free and visible */
+    pointer_set_active(0);
+    CHECK(!pointer_wants_hidden() && !pointer_wants_hold());
+    pointer_set_active(1);
+    CHECK(pointer_wants_hidden() && pointer_wants_hold());
+    /* in a window: ShowCursor hides the pointer, and the menus show it again */
+    call1(I_user32_SetCursor, 1);
+    CHECK(!pointer_wants_hidden());
+    CHECK((int32_t)call1(I_user32_ShowCursor, 0) == -1);
+    CHECK(pointer_wants_hidden() && pointer_wants_hold());
+    CHECK((int32_t)call1(I_user32_ShowCursor, 1) == 0);
+    CHECK(!pointer_wants_hidden() && !pointer_wants_hold());
+    call1(I_user32_ClipCursor, 0);
+}
+
+/* ---------------------------------------------------------------- display modes */
+/* The filter of the game (0xf0ad70): the shape of a mode is one of these. The frame of that function is in guest memory:
+ * the hook changes the value that the game compares. */
+static int game_keeps(int w, int h, int screen_w, int screen_h) {
+    static const float shapes[5] = {1.33333f, 1.25f, 1.77778f, 1.66667f, 1.6f};
+    static uint32_t frame;
+    if (!frame) frame = gcalloc(256);
+    uint32_t ebp = frame + 0x80;
+    for (uint32_t k = 0; k < 5; k++) wrf(ebp - 0x7c + 16 * k, shapes[k]);
+    wr32(ebp + 0xc, (uint32_t)w); wr32(ebp + 0x10, (uint32_t)h);
+    wrf(ebp - 0x14, (float)((double)w / h) * 100.0f);
+    sing_enh_screen_shape(ebp, screen_w, screen_h);
+    for (uint32_t k = 0; k < 5; k++)
+        if (fabs((double)rdf(ebp - 0x7c + 16 * k) * 100.0 - (double)rdf(ebp - 0x14)) < 0.001) return 1;
+    return 0;
+}
+static void test_modes(void) {
+    /* MacBook Air 13" and 15", MacBook Pro 14" and 16", 21:9, 4K, 5K, 1080p, and a 14" MacBook Pro with "More Space" */
+    static const uint32_t scr[][2] = {{2560, 1664}, {2880, 1864}, {3024, 1964}, {3456, 2234}, {3440, 1440}, {3840, 2160},
+                                      {5120, 2880}, {1920, 1080}, {3600, 2338}};
+    for (size_t s = 0; s < sizeof scr / sizeof scr[0]; s++) {
+        uint32_t m[D3D9_MAX_MODES][2], n = d3d9_display_modes(scr[s][0], scr[s][1], m);
+        int w = (int)scr[s][0], h = (int)scr[s][1], native = 0, wide = 0;
+        CHECK(n > 0 && n <= D3D9_MAX_MODES);
+        for (uint32_t i = 0; i < n; i++) {
+            CHECK(m[i][0] <= scr[s][0] && m[i][1] <= scr[s][1]);
+            if (i) CHECK(m[i][0] > m[i - 1][0] || (m[i][0] == m[i - 1][0] && m[i][1] > m[i - 1][1]));
+            if (!game_keeps((int)m[i][0], (int)m[i][1], w, h)) continue;
+            if (m[i][0] == scr[s][0] && m[i][1] == scr[s][1]) native = 1;
+            else if (m[i][0] == scr[s][0]) wide = 1;
+        }
+        CHECK(native);
+        if (s < 4) CHECK(wide);   /* a MacBook: also a 16:10 or 16:9 size with the full width */
+    }
+    CHECK(!game_keeps(1366, 768, 2560, 1664));   /* the filter still drops the other shapes, as on Windows */
+}
+
+/* ---------------------------------------------------------------- graphics failures */
+/* The test program links rt.c without the log, as the builds of the players do. main() sets HOME to an empty folder. */
+static void test_graphics_error(void) {
+    char path[1100], text[8192];
+    snprintf(path, sizeof path, "%s/GraphicsErrors.txt", rt_data_root());
+    CHECK(access(path, F_OK) != 0);
+    CHECK_STR(rt_graphics_message(), "");
+    if (!mtsr_start_failure()) { CHECK(!"MTSR2.2 started without its shaders"); return; }
+    CHECK(strstr(rt_graphics_message(), "Anti-Aliasing could not start") != NULL);
+    CHECK(strstr(rt_graphics_message(), path) != NULL);
+    char first[2048];
+    snprintf(first, sizeof first, "%s", rt_graphics_message());
+    for (int k = 0; k < 1000; k++) rt_graphics_error("a second message", "failure %d", k);   /* one message, a small file */
+    CHECK_STR(rt_graphics_message(), first);
+    FILE *f = fopen(path, "r");
+    CHECK(f != NULL);
+    if (!f) return;
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    CHECK(strstr(text, "MTSR2.2 did not start") != NULL);
+    CHECK(strstr(text, "failure 0\n") != NULL && strstr(text, "failure 999") == NULL);
+}
+
 /* ---------------------------------------------------------------- the MTSR2.2 upscaler (tests/mtsr_tests.mm) */
 int mtsr_tests(void);
 static void test_mtsr(void) { failures += mtsr_tests(); }
@@ -444,9 +631,19 @@ int main(void) {
         {"shader translator", test_shader},
         {"module files outside the game folder", test_system_files},
         {"x86 translator", test_translator},
+        {"mouse and pointer", test_mouse},
+        {"display modes", test_modes},
         {"MTSR2.2 upscaler", test_mtsr},
+        {"graphics failures", test_graphics_error},
     };
     setvbuf(stdout, NULL, _IOLBF, 0);   /* a fatal error ends the process without a flush of stdout */
+    /* an empty home folder: the tests must not read or change the data folder of the game */
+    char home[1024], dir[1100];
+    const char *tmp = getenv("TMPDIR");
+    snprintf(home, sizeof home, "%s/rt_tests.XXXXXX", tmp ? tmp : "/tmp");
+    if (!mkdtemp(home) || setenv("HOME", home, 1) != 0) { printf("cannot make a home folder for the tests\n"); return 2; }
+    static const char *const parts[] = {"Library", "Library/Application Support", "Library/Application Support/SingularityMac"};
+    for (int k = 0; k < 3; k++) { snprintf(dir, sizeof dir, "%s/%s", home, parts[k]); mkdir(dir, 0755); }
     if (setenv("SING_PHYSX_DIR", "/test-system-folder", 1) != 0) { printf("setenv failed\n"); return 2; }
     rt_mem_init();
     rt_thread_create_main(0x100000);
@@ -456,6 +653,10 @@ int main(void) {
         printf("%s  %s\n", failures == before ? "ok    " : "FAILED", tests[k].name);
         fflush(stdout);
     }
+    snprintf(dir, sizeof dir, "%s/GraphicsErrors.txt", rt_data_root());
+    unlink(dir);
+    for (int k = 2; k >= 0; k--) { snprintf(dir, sizeof dir, "%s/%s", home, parts[k]); rmdir(dir); }
+    rmdir(home);
     if (failures) {
         printf("%d checks failed\n", failures);
         return 1;

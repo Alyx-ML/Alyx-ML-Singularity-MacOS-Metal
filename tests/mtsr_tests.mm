@@ -15,6 +15,7 @@
 #include <dispatch/dispatch.h>
 
 extern "C" int mtsr_tests(void);
+extern "C" int mtsr_start_failure(void);
 
 static int failed;
 #define CHECK(cond) \
@@ -136,6 +137,33 @@ static void test_upscale(void) {
                       (unsigned long)wrong, worst[0], worst[1], worst[2]);
     CHECK(wrong == 0);
     d3d9_mtsr_drop();
+}
+
+// a GPU that is not in the Metal 4 family: MTSR2.2 cannot start on it. All other calls go to the GPU of this Mac.
+@interface OldGPU : NSProxy
+- (instancetype)initWithDevice:(id<MTLDevice>)dev;
+@end
+@implementation OldGPU {
+    id<MTLDevice> _dev;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)dev { _dev = dev; return self; }
+- (BOOL)supportsFamily:(MTLGPUFamily)family { return family == MTLGPUFamilyMetal4 ? NO : [_dev supportsFamily:family]; }
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel { return [(NSObject *)_dev methodSignatureForSelector:sel]; }
+- (void)forwardInvocation:(NSInvocation *)inv { [inv invokeWithTarget:_dev]; }
+@end
+
+// 1 when d3d9_mtsr_run gave no image because MTSR2.2 did not start (the test of the graphics failures, rt_tests.c)
+int mtsr_start_failure(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 0;
+        id<MTLDevice> old = (id<MTLDevice>)[[OldGPU alloc] initWithDevice:dev];
+        id<MTLTexture> color = target(dev, MTLPixelFormatRGBA16Float, 32, 32);
+        id<MTLTexture> depth = target(dev, MTLPixelFormatDepth32Float, 32, 32);
+        id<MTLTexture> motion = target(dev, MTLPixelFormatRG16Float, 32, 32);
+        d3d9_mtsr_drop();
+        return d3d9_mtsr_run(old, nil, color, depth, motion, nil, 64, 64, 0.1f, 1000.0f, 0.0f, 0.0f, 0.0f, 1) == nil;
+    }
 }
 
 int mtsr_tests(void) {

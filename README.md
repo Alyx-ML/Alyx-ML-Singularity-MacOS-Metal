@@ -131,7 +131,7 @@ Anti-Aliasing:
 
 Sharpening sharpens the MetalFX or MTSR image. It has an effect only when Anti-Aliasing is not Off.
 
-Frame Generation makes one more frame between two frames of the game. It needs macOS 26 or later and Anti-Aliasing that is not Off. Each frame of the game is shown half a frame later.
+Frame Generation makes one more frame between two frames of the game. It needs macOS 27 or later and Anti-Aliasing that is not Off. Each frame of the game is shown half a frame later.
 
 Global Illumination adds light that bounces off lit surfaces onto surfaces near them. Each frame adds its result to the result of up to 15 previous frames, so the light has less noise. The light of the previous frame also lights the surfaces for the next frame, so the light bounces two times or more. When the light changes quickly, the old result is removed from the mix. With Low, Medium and High, Global Illumination uses only the image on the screen. Light from surfaces that are not on the screen is not added.
 
@@ -173,7 +173,7 @@ The app keeps saved games, game options and the settings in this folder:
 ~/Library/Application Support/SingularityMac
 ```
 
-The app writes no log files. The installer does not change saved games or settings.
+The app writes no log files. There is one exception: when a graphics feature cannot start, or the graphics processor reports an error, the app shows a message and writes the details to `GraphicsErrors.txt` in this folder. The installer does not change saved games or settings.
 
 ## Troubleshooting
 

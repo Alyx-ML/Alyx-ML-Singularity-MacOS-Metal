@@ -31,6 +31,12 @@ PHYSX_FILES=(
     "PhysXCooking.dll FILE_CMP_GPU_DLLS_283_PhysXCooking_dll 9940194a8491006f0a29ebce252eb2d2ae2e8cfcaa1840fd3c44b6afad101961"
     "PhysXDevice.dll FILE_COMMON_PhysXDevice_dll d87f3312358e8c6c053cc367535aae187eedf185ef58ecaf010412815533943f"
 )
+# the art of the app, any version: the app icon and the logo of the launcher window (also GAME_ICON and GAME_SPLASH in the
+# Makefile)
+GAME_ART=(
+    "goggame-1207659239.ico"
+    "RvGame/Splash/PC/Splash.bmp"
+)
 PY_PACKAGES=(capstone==5.0.9)
 APP_FILE="Singularity.app"
 
@@ -50,6 +56,12 @@ while [ $# -gt 0 ]; do
         *) [ -z "$GAME" ] || fail "give one game folder only"; GAME="$1"; shift ;;
     esac
 done
+
+# before the long steps: a wrong folder must not cost a complete build. DEST becomes a full path, because the script
+# changes its folder later.
+[ -d "$DEST" ] || fail "the folder '$DEST' does not exist."
+[ -w "$DEST" ] || fail "you cannot write to '$DEST'. Use --dest with a different folder, for example --dest ~/Applications."
+DEST="$(cd "$DEST" && pwd)"
 
 step "Checking this Mac"
 [ "$(uname -m)" = "arm64" ] || fail "this port needs a Mac with Apple silicon (arm64). This Mac is $(uname -m)."
@@ -91,6 +103,9 @@ for entry in "${GAME_FILES[@]}"; do
   Found SHA-256:    $SUM
   Expected SHA-256: $want (GOG release)
   Only the GOG release is supported."
+done
+for file in "${GAME_ART[@]}"; do
+    [ -f "$GAME/$file" ] || fail "the game folder '$GAME' has no $file. Install the GOG release again to get this file back."
 done
 echo "Game folder: $GAME"
 echo "The game files are the supported GOG version."
@@ -148,8 +163,6 @@ make -j"$JOBS" "${MAKEVARS[@]}" app
 [ -d "build/$APP_FILE" ] || fail "the build did not make build/$APP_FILE."
 
 step "Installing the app in $DEST"
-[ -d "$DEST" ] || fail "the folder '$DEST' does not exist."
-[ -w "$DEST" ] || fail "you cannot write to '$DEST'. Use --dest with a different folder, for example --dest ~/Applications."
 rm -rf "${DEST:?}/$APP_FILE"
 ditto "build/$APP_FILE" "$DEST/$APP_FILE"
 

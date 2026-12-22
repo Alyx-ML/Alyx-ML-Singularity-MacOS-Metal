@@ -106,6 +106,7 @@
 #import <MetalFX/MetalFX.h>
 #include "rt32.h"
 #include "rt_enh.h"
+#include "graphics_error.h"
 #import "d3d9_mtsr.h"
 #include <math.h>
 #include <string.h>
@@ -2729,7 +2730,7 @@ int d3d9_enh_taa_available(id<MTLDevice> dev) {
     if (rt_enh && rt_enh->aa >= RT_ENH_AA_MTSR) {   // MTSR (d3d9_mtsr.mm): Metal 4 compute passes, no MetalFX
         if (!E.mtsr_support) {
             E.mtsr_support = m4_compiler(dev) ? 1 : -1;
-            if (E.mtsr_support < 0) rt_log("[d3d9] temporal anti-aliasing: no Metal 4 compiler for MTSR; the scene has no anti-aliasing");
+            if (E.mtsr_support < 0) rt_graphics_error(RT_NO_AA, "[d3d9] temporal anti-aliasing: no Metal 4 compiler for MTSR; the scene has no anti-aliasing");
         }
         E.taa_mask_ok = 1;   // the reactive mask of MTSR needs no MetalFX
         return E.mtsr_support > 0;
@@ -2737,7 +2738,7 @@ int d3d9_enh_taa_available(id<MTLDevice> dev) {
     if (!E.taa_support) {
         E.taa_support = [MTLFXTemporalScalerDescriptor supportsMetal4FX:dev] && m4_compiler(dev) ? 1 : -1;
         if (E.taa_support < 0)
-            rt_log("[d3d9] temporal anti-aliasing: the GPU does not support MetalFX temporal scaling; the scene has no anti-aliasing");
+            rt_graphics_error(RT_NO_AA, "[d3d9] temporal anti-aliasing: the GPU does not support MetalFX temporal scaling; the scene has no anti-aliasing");
         if (@available(macOS 14.4, *)) E.taa_mask_ok = 1;
         else rt_log("[d3d9] temporal anti-aliasing: MetalFX takes a reactive mask only on macOS 14.4 or later; effects have no reactive mask");
     }
@@ -2983,7 +2984,7 @@ int d3d9_enh_taa(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, NSUInteger 
                 }
                 id<MTL4FXTemporalScaler> s = [sd newTemporalScalerWithDevice:dev compiler:m4_compiler(dev)];
                 if (!s) {
-                    rt_log("[d3d9] temporal anti-aliasing: MetalFX did not create a temporal scaler for %lux%lu -> %lux%lu (format %lu); "
+                    rt_graphics_error(RT_NO_AA, "[d3d9] temporal anti-aliasing: MetalFX did not create a temporal scaler for %lux%lu -> %lux%lu (format %lu); "
                            "the scene has no anti-aliasing", (unsigned long)w, (unsigned long)h, (unsigned long)ow, (unsigned long)oh,
                            (unsigned long)color.pixelFormat);
                     E.taa_support = -1;
@@ -2991,7 +2992,7 @@ int d3d9_enh_taa(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, NSUInteger 
                 }
                 if (!(color.usage & MTLTextureUsageRenderTarget) || (color.usage & s.colorTextureUsage) != s.colorTextureUsage ||
                     (E.taa_mv.usage & s.motionTextureUsage) != s.motionTextureUsage || (E.taa_depth.usage & s.depthTextureUsage) != s.depthTextureUsage) {
-                    rt_log("[d3d9] temporal anti-aliasing: MetalFX needs texture usages (color 0x%lx, motion 0x%lx, depth 0x%lx) that the "
+                    rt_graphics_error(RT_NO_AA, "[d3d9] temporal anti-aliasing: MetalFX needs texture usages (color 0x%lx, motion 0x%lx, depth 0x%lx) that the "
                            "scene textures do not have (0x%lx, 0x%lx, 0x%lx), or the scene is not a render target; the scene has no anti-aliasing",
                            (unsigned long)s.colorTextureUsage, (unsigned long)s.motionTextureUsage, (unsigned long)s.depthTextureUsage,
                            (unsigned long)color.usage, (unsigned long)E.taa_mv.usage, (unsigned long)E.taa_depth.usage);
@@ -3065,7 +3066,7 @@ int d3d9_enh_fg(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, id<MTLTextur
     if (@available(macOS 26.0, *)) {
         if (!E.fg_support) {
             E.fg_support = [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:dev] && m4_compiler(dev) ? 1 : -1;
-            if (E.fg_support < 0) rt_log("[d3d9] frame generation: the GPU does not support MetalFX frame interpolation; no frames are generated");
+            if (E.fg_support < 0) rt_graphics_error(RT_NO_FG, "[d3d9] frame generation: the GPU does not support MetalFX frame interpolation; no frames are generated");
         }
         if (E.fg_support < 0 || !E.taa_mv || !E.taa_depth) return 0;
         NSUInteger iw = E.taa_mv.width, ih = E.taa_mv.height, ow = color.width, oh = color.height;
@@ -3093,7 +3094,7 @@ int d3d9_enh_fg(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, id<MTLTextur
                 fd.outputWidth = ow; fd.outputHeight = oh;
                 fi = [fd newFrameInterpolatorWithDevice:dev compiler:m4_compiler(dev)];
                 if (!fi) {
-                    rt_log("[d3d9] frame generation: MetalFX did not create a frame interpolator for %lux%lu -> %lux%lu (format %lu); "
+                    rt_graphics_error(RT_NO_FG, "[d3d9] frame generation: MetalFX did not create a frame interpolator for %lux%lu -> %lux%lu (format %lu); "
                            "no frames are generated", (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh,
                            (unsigned long)color.pixelFormat);
                     E.fg_support = -1;
@@ -3102,7 +3103,7 @@ int d3d9_enh_fg(id<MTLDevice> dev, M4Cmd *cb, id<MTLTexture> color, id<MTLTextur
                 if ((color.usage & fi.colorTextureUsage) != fi.colorTextureUsage || (prev.usage & fi.colorTextureUsage) != fi.colorTextureUsage ||
                     (ui.usage & fi.uiTextureUsage) != fi.uiTextureUsage || (E.taa_mv.usage & fi.motionTextureUsage) != fi.motionTextureUsage ||
                     (E.taa_depth.usage & fi.depthTextureUsage) != fi.depthTextureUsage) {
-                    rt_log("[d3d9] frame generation: MetalFX needs texture usages (color 0x%lx, UI 0x%lx, motion 0x%lx, depth 0x%lx) that the "
+                    rt_graphics_error(RT_NO_FG, "[d3d9] frame generation: MetalFX needs texture usages (color 0x%lx, UI 0x%lx, motion 0x%lx, depth 0x%lx) that the "
                            "frame textures do not have (0x%lx, 0x%lx, 0x%lx, 0x%lx); no frames are generated",
                            (unsigned long)fi.colorTextureUsage, (unsigned long)fi.uiTextureUsage, (unsigned long)fi.motionTextureUsage,
                            (unsigned long)fi.depthTextureUsage, (unsigned long)color.usage, (unsigned long)ui.usage,

@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include "cpu.h"
 #include "module.h"
+#include "graphics_error.h"
 
 /* ---------------------------------------------------------------- logging and fatal errors */
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

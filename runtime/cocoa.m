@@ -11,6 +11,7 @@ id<MTLDevice> rt_metal_device(void);   /* d3d9_host.m */
 #include <stdatomic.h>
 #include <pthread.h>
 #include "cocoa.h"
+#include "pointer.h"
 void rt_log(const char *fmt, ...);
 
 enum {
@@ -24,8 +25,8 @@ enum { VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, VK_XBUTTON1 = 5, VK_XBUTT
 static double g_scale = 1;     /* pixels per point (primary display) */
 static int g_active;
 static _Atomic int g_dx, g_dy;
-static int g_clip, g_clip_r[4];
 static _Atomic int g_foreground;   /* the app is the active app (set on the main thread, read on the game thread) */
+static int g_key;                  /* a game window has the keyboard: no alert or other panel is in front (main thread) */
 
 static void scale_init(void) {
     CGDirectDisplayID d = CGMainDisplayID();
@@ -88,13 +89,15 @@ void cocoa_primary_px(int *w, int *h) {
 - (void)applicationDidBecomeActive:(NSNotification *)n {
     atomic_store(&g_foreground, 1);
     update_presentation();
+    cocoa_pointer_update();
     win_from_cocoa(0, WM_ACTIVATEAPP, 1, 0);
 }
-/* Another app is active: as on Windows, the cursor clip of the game ends (the game sets it again when it is
- * active again), and the game no longer moves the cursor (cocoa_set_cursor_pos). */
+/* Another app is active: as on Windows, the cursor clip of the game ends (win_from_cocoa; the game sets it again when
+ * it is active again), and the game no longer hides, holds or moves the pointer (cocoa_pointer_update,
+ * cocoa_set_cursor_pos). */
 - (void)applicationDidResignActive:(NSNotification *)n {
     atomic_store(&g_foreground, 0);
-    g_clip = 0;
+    cocoa_pointer_update();
     update_presentation();
     win_from_cocoa(0, WM_ACTIVATEAPP, 0, 0);
 }
@@ -107,6 +110,8 @@ static void app_init(void) {   /* main thread */
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     delegate = [RTAppDelegate new];
     NSApp.delegate = delegate;
+    /* the launcher window made the app active before this delegate existed: no applicationDidBecomeActive comes then */
+    if (NSApp.active) atomic_store(&g_foreground, 1);
     NSMenu *bar = [NSMenu new], *app = [NSMenu new];
     NSMenuItem *item = [NSMenuItem new];
     [app addItemWithTitle:@"Quit Singularity" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -167,6 +172,12 @@ static uint32_t mk_flags(NSEvent *e) {
            ((b & 4) ? 0x10 : 0) | ((b & 8) ? 0x20 : 0) | ((b & 16) ? 0x40 : 0);
 }
 - (uint32_t)clientPos:(NSEvent *)e {
+    int px, py;
+    if (pointer_held(&px, &py)) {   /* the Mac pointer stands still: the game's own pointer position */
+        int ox, oy, cw, ch;
+        cocoa_window_get_client((__bridge void *)self.window, &ox, &oy, &cw, &ch);
+        return (uint32_t)(uint16_t)(px - ox) | (uint32_t)(uint16_t)(py - oy) << 16;
+    }
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
     double s = self.pxPerPt > 0 ? self.pxPerPt : px_per_pt(); int x = (int)lround(p.x * s), y = (int)lround(p.y * s);
     return (uint32_t)(uint16_t)x | (uint32_t)(uint16_t)y << 16;
@@ -188,15 +199,14 @@ static uint32_t mk_flags(NSEvent *e) {
     if (e.buttonNumber == 2) [self button:e msg:WM_MBUTTONUP vk:VK_MBUTTON down:0 xbutton:0];
     else if (e.buttonNumber <= 4) [self button:e msg:WM_XBUTTONUP vk:(int)(VK_XBUTTON1 + e.buttonNumber - 3) down:0 xbutton:(int)(e.buttonNumber - 2)];
 }
+/* Keep a pointer that follows the mouse inside the clip rectangle of the game. */
 static void enforce_clip(void) {
-    if (!g_clip) return;
     int x, y; cocoa_cursor_pos(&x, &y);
-    int nx = x < g_clip_r[0] ? g_clip_r[0] : x >= g_clip_r[2] ? g_clip_r[2] - 1 : x;
-    int ny = y < g_clip_r[1] ? g_clip_r[1] : y >= g_clip_r[3] ? g_clip_r[3] - 1 : y;
-    if (nx != x || ny != y) cocoa_set_cursor_pos(nx, ny);
+    if (pointer_clamp(&x, &y)) cocoa_set_cursor_pos(x, y);
 }
 - (void)moved:(NSEvent *)e {
-    int dx = (int)lround(e.deltaX * g_scale), dy = (int)lround(e.deltaY * g_scale);
+    int dx, dy;
+    pointer_moved(e.deltaX, e.deltaY, g_scale, px_per_pt(), &dx, &dy);
     atomic_fetch_add(&g_dx, dx); atomic_fetch_add(&g_dy, dy);
     di_mouse_move(dx, dy);
     enforce_clip();
@@ -263,8 +273,8 @@ static void layout(RTWindow *w, int x, int y, int cw, int ch);
 - (void)windowDidMove:(NSNotification *)n { win_from_cocoa(self.hwnd, WM_MOVE, 0, [self clientOrigin]); }
 - (void)windowDidMiniaturize:(NSNotification *)n { win_from_cocoa(self.hwnd, WM_SIZE, 1, 0); }
 - (void)windowDidDeminiaturize:(NSNotification *)n { win_from_cocoa(self.hwnd, WM_SIZE, 0, [self clientSize]); }
-- (void)windowDidBecomeKey:(NSNotification *)n { update_presentation(); win_from_cocoa(self.hwnd, WM_ACTIVATE, 1, 0); win_from_cocoa(self.hwnd, WM_SETFOCUS, 0, 0); }
-- (void)windowDidResignKey:(NSNotification *)n { win_from_cocoa(self.hwnd, WM_ACTIVATE, 0, 0); win_from_cocoa(self.hwnd, WM_KILLFOCUS, 0, 0); }
+- (void)windowDidBecomeKey:(NSNotification *)n { g_key = 1; cocoa_pointer_update(); update_presentation(); win_from_cocoa(self.hwnd, WM_ACTIVATE, 1, 0); win_from_cocoa(self.hwnd, WM_SETFOCUS, 0, 0); }
+- (void)windowDidResignKey:(NSNotification *)n { g_key = 0; cocoa_pointer_update(); win_from_cocoa(self.hwnd, WM_ACTIVATE, 0, 0); win_from_cocoa(self.hwnd, WM_KILLFOCUS, 0, 0); }
 @end
 /* WM_CLOSE to every game window (main thread); returns the number of windows */
 static int close_game_windows(void) {
@@ -320,7 +330,7 @@ void *cocoa_window_new(uint32_t hwnd, int x, int y, int cw, int ch, int titled, 
     });
     return res;
 }
-void cocoa_window_free(void *p) { on_main(^{ RTWindow *w = (__bridge_transfer RTWindow *)p; w.delegate = nil; [w orderOut:nil]; [w close]; update_presentation(); }); }
+void cocoa_window_free(void *p) { on_main(^{ RTWindow *w = (__bridge_transfer RTWindow *)p; if (w.keyWindow) { g_key = 0; cocoa_pointer_update(); } w.delegate = nil; [w orderOut:nil]; [w close]; update_presentation(); }); }
 void cocoa_window_show(void *p, int show, int activate) {
     on_main(^{
         RTWindow *w = (__bridge RTWindow *)p;
@@ -456,23 +466,64 @@ void cocoa_pump(int wait_ms) {
 
 /* ---------------- cursor ---------------- */
 void cocoa_cursor_pos(int *x, int *y) {
+    if (pointer_held(x, y)) return;
     NSPoint p = [NSEvent mouseLocation];
     double k, ox, oy; xform(&k, &ox, &oy);
     *x = (int)lround((p.x - ox) / k); *y = (int)lround((primary_h() - p.y - oy) / k);
 }
+/* Move the Mac pointer to a point of the screen (top-left origin). The jump must not count as a movement of the mouse. */
+static void warp(double x, double y) {
+    NSPoint p = [NSEvent mouseLocation];
+    if (CGWarpMouseCursorPosition(CGPointMake(x, y)) == kCGErrorSuccess) pointer_jumped(x - p.x, y - (primary_h() - p.y));
+}
 void cocoa_set_cursor_pos(int x, int y) {
     if (!atomic_load(&g_foreground)) return;   /* another app is active: its cursor stays where the user puts it */
+    if (pointer_place(x, y)) return;
     double k, ox, oy; xform(&k, &ox, &oy);
-    CGWarpMouseCursorPosition(CGPointMake(ox + x * k, oy + y * k));
-    CGAssociateMouseAndMouseCursorPosition(true);
+    warp(ox + x * k, oy + y * k);
+    CGAssociateMouseAndMouseCursorPosition(true);   /* macOS otherwise holds the pointer for 0.25 s after the jump */
 }
-void cocoa_cursor_visible(int v) { on_main(^{ if (v) [NSCursor unhide]; else [NSCursor hide]; }); }
-void cocoa_cursor_clip(int on, int l, int t, int r, int b) {
-    on_main(^{ g_clip = on && r > l && b > t; g_clip_r[0] = l; g_clip_r[1] = t; g_clip_r[2] = r; g_clip_r[3] = b; enforce_clip(); });
+/* Hold, release, hide or show the Mac pointer as the state of pointer.h needs it. Runs after each change of the game's
+ * pointer and of the active window. */
+void cocoa_pointer_update(void) {
+    on_main(^{
+        static int hidden;
+        pointer_set_active(atomic_load(&g_foreground) && g_key);
+        int hold = pointer_wants_hold(), hide = pointer_wants_hidden(), x = 0, y = 0;
+        int held = pointer_held(&x, &y);
+        if (hide && !hidden) [NSCursor hide];
+        if (hold && !held) {
+            cocoa_cursor_pos(&x, &y);
+            /* the pointer waits in the middle of the game image, so that each click goes to the game */
+            NSWindow *w = NSApp.keyWindow;
+            if ([w isKindOfClass:[RTWindow class]]) {
+                NSRect r = client_screen_rect((RTWindow *)w);
+                warp(NSMidX(r), primary_h() - NSMidY(r));
+            }
+            CGAssociateMouseAndMouseCursorPosition(false);
+            pointer_hold(1, x, y);
+        } else if (!hold && held) {   /* the Mac pointer goes on from the position of the game's pointer */
+            pointer_hold(0, 0, 0);
+            CGAssociateMouseAndMouseCursorPosition(true);
+            cocoa_set_cursor_pos(x, y);
+        }
+        if (!hide && hidden) [NSCursor unhide];
+        hidden = hide;
+        enforce_clip();
+    });
 }
+/* A pointer image with only transparent pixels. An NSImage without an image representation is not a pointer image:
+ * macOS then keeps the pointer that it showed before. */
 static NSCursor *blank_cursor(void) {
     static NSCursor *b;
-    if (!b) { NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)]; b = [[NSCursor alloc] initWithImage:img hotSpot:NSZeroPoint]; }
+    if (!b) {
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:16 pixelsHigh:16 bitsPerSample:8
+            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:16 * 4 bitsPerPixel:32];
+        memset(rep.bitmapData, 0, 16 * 16 * 4);
+        NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
+        [img addRepresentation:rep];
+        b = [[NSCursor alloc] initWithImage:img hotSpot:NSZeroPoint];
+    }
     return b;
 }
 void *cocoa_cursor_system(int id) {
@@ -548,6 +599,14 @@ int cocoa_alert(const char *title, const char *text, int critical, int nbuttons,
         if (r < 0 || r >= (nbuttons ? nbuttons : 1)) r = 0;
     });
     return r;
+}
+
+void cocoa_notice(const char *title, const char *text) {
+    NSString *t = title_str(title), *x = title_str(text);
+    /* a run loop block and not a main queue block: calls of other threads to the main thread (on_main) go on while the
+     * alert is open */
+    [NSRunLoop.mainRunLoop performInModes:@[NSDefaultRunLoopMode] block:^{ cocoa_alert(t.UTF8String, x.UTF8String, 0, 0, NULL); }];
+    CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
 int cocoa_vsync(double *ts, double *period) {

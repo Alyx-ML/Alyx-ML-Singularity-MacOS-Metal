@@ -516,7 +516,7 @@ static inline void op(M4Compute *s) {
     _tv = [dev newArgumentTableWithDescriptor:td error:&err];
     _tf = _tv ? [dev newArgumentTableWithDescriptor:td error:&err] : nil;
     _tc = _tf ? [dev newArgumentTableWithDescriptor:td error:&err] : nil;
-    if (!_tc) { rt_log("[mtl4] Metal did not create the argument tables (%s)", err ? err.localizedDescription.UTF8String : "no error"); return nil; }
+    if (!_tc) { rt_graphics_error(NULL, "[mtl4] Metal did not create the argument tables (%s)", err ? err.localizedDescription.UTF8String : "no error"); return nil; }
     _all = [NSMutableArray new];
     _layer_sets = [NSMutableArray new];
     pthread_mutex_init(&_mu, NULL);
@@ -556,7 +556,7 @@ id<MTL4Compiler> m4_compiler(id<MTLDevice> dev) {
         tried = 1;
         NSError *err = nil;
         c = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
-        if (!c) rt_log("[mtl4] Metal did not create a Metal 4 compiler (%s)", err ? err.localizedDescription.UTF8String : "no error");
+        if (!c) rt_graphics_error(NULL, "[mtl4] Metal did not create a Metal 4 compiler (%s)", err ? err.localizedDescription.UTF8String : "no error");
     }
     return c;
 }

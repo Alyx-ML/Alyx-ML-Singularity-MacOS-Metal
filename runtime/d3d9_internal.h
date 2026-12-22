@@ -121,3 +121,8 @@ typedef struct {
 // constant FFVSConsts &k)` and `static void ps_ff(thread PSRegs &in, thread PSORegs &o, constant PSConsts &k, ...)`
 int d3d9_ffvs(const FFVSKey *key, ShaderInfo *out);
 int d3d9_ffps(const FFPSKey *key, ShaderInfo *out);
+
+// ---- display modes (d3d9_metal.m) ----
+#define D3D9_MAX_MODES 32
+// the modes {width, height} for a screen of sw x sh pixels, at most D3D9_MAX_MODES; returns their number
+uint32_t d3d9_display_modes(uint32_t sw, uint32_t sh, uint32_t (*m)[2]);
