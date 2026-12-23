@@ -14,6 +14,8 @@
  *   - the x86 translator: tests/xlat_cases.py translates small x86 functions, and this program runs them;
  *   - the mouse: the camera gets each movement also at the edges of a picture with black bars, and the Mac pointer is
  *     hidden while the game shows none (pointer.h), with the user32 and DirectInput calls that the game makes;
+ *   - an app switch: the pointer is held again and the held keys are up, also when the game handles its messages late;
+ *   - the registry file: a start with a damaged file goes on with the good lines and keeps the damaged file;
  *   - the display modes: the resolution list of the game keeps the full width of each Mac screen (d3d9_display_modes and
  *     sing_enh_screen_shape);
  *   - graphics failures: a build without a log writes GraphicsErrors.txt, and the player gets one message;
@@ -25,6 +27,7 @@
 #include "d3d9_internal.h"
 #include "pointer.h"
 #include "cocoa.h"
+#include "user32.h"
 #include "xlat_cases.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -68,7 +71,17 @@ void I_kernel32_LeaveCriticalSection(CPU *restrict c);
 void I_user32_SetCursor(CPU *restrict c);
 void I_user32_ShowCursor(CPU *restrict c);
 void I_user32_ClipCursor(CPU *restrict c);
+void I_user32_GetClipCursor(CPU *restrict c);
+void I_user32_RegisterClassExW(CPU *restrict c);
+void I_user32_CreateWindowExW(CPU *restrict c);
+void I_user32_DestroyWindow(CPU *restrict c);
+void I_user32_PeekMessageW(CPU *restrict c);
+void I_user32_GetKeyState(CPU *restrict c);
 void I_dinput8_DirectInput8Create(CPU *restrict c);
+void I_advapi32_RegOpenKeyExW(CPU *restrict c);                         /* advapi32.c */
+void I_advapi32_RegCreateKeyExW(CPU *restrict c);
+void I_advapi32_RegSetValueExW(CPU *restrict c);
+void I_advapi32_RegQueryValueExW(CPU *restrict c);
 void sing_enh_screen_shape(uint32_t ebp, int screen_w, int screen_h);   /* sing_enh.c */
 int mtsr_start_failure(void);                                          /* tests/mtsr_tests.mm */
 
@@ -521,6 +534,168 @@ static void test_mouse(void) {
     call1(I_user32_ClipCursor, 0);
 }
 
+/* ---------------------------------------------------------------- an app switch */
+STDCALL(test, WindowProc, 4) { return ARG(1) == WM_NCCREATE; }
+static uint32_t gwstr(const char *s) {
+    uint32_t n = (uint32_t)strlen(s) + 1, p = gcalloc(2 * n);
+    utf8_to_gwcs(s, p, n);
+    return p;
+}
+/* the messages of AppKit when another app gets the keyboard, and when the game has it again (cocoa.m) */
+static void app_leaves(uint32_t h) {
+    win_from_cocoa(h, WM_ACTIVATE, 0, 0);
+    win_from_cocoa(h, WM_KILLFOCUS, 0, 0);
+    pointer_set_active(0);
+    win_from_cocoa(0, WM_ACTIVATEAPP, 0, 0);
+}
+static void app_returns(uint32_t h) {
+    win_from_cocoa(0, WM_ACTIVATEAPP, 1, 0);
+    pointer_set_active(1);
+    win_from_cocoa(h, WM_ACTIVATE, 1, 0);
+    win_from_cocoa(h, WM_SETFOCUS, 0, 0);
+}
+/* The game retrieves all its messages. The result is the number of the key-up messages for the key vk. */
+static int read_messages(uint32_t vk) {
+    static uint32_t m;
+    int ups = 0;
+    if (!m) m = gcalloc(32);
+    while (call(I_user32_PeekMessageW, 5, (uint32_t[]){m, 0, 0, 0, 1})) ups += (rd32(m + 4) == WM_KEYUP || rd32(m + 4) == WM_SYSKEYUP) && rd32(m + 8) == vk;
+    return ups;
+}
+static int key_down(uint32_t vk) { return (call1(I_user32_GetKeyState, vk) & 0x8000) != 0; }
+static void test_app_switch(void) {
+    enum { MAC_W = 0x0D, MAC_SHIFT = 0x38, MAC_COMMAND = 0x37 };
+    uint32_t cls = gcalloc(48), name = gwstr("test window"), rect = gcalloc(16), got = gcalloc(16);
+    wr32(cls, 48); wr32(cls + 8, rt_thunk_address(I_test_WindowProc, "test", "WindowProc")); wr32(cls + 40, name);
+    CHECK(call1(I_user32_RegisterClassExW, cls) != 0);
+    uint32_t h = call(I_user32_CreateWindowExW, 12, (uint32_t[]){0, name, name, 0x90000000u, 0, 0, 1920, 1080, 0, 0, 0, 0});
+    CHECK(h != 0);
+    app_returns(h);
+    read_messages(0);
+
+    /* the mouse during play: the game keeps the pointer in its window and shows none */
+    wr32(rect + 8, 1920); wr32(rect + 12, 1080);
+    call1(I_user32_SetCursor, 0);
+    call1(I_user32_ClipCursor, rect);
+    CHECK(pointer_wants_hold() && pointer_wants_hidden());
+    app_leaves(h);
+    CHECK(!pointer_wants_hold() && !pointer_wants_hidden());
+    app_returns(h);   /* the game has not handled a message yet: the pointer is held without a new ClipCursor call */
+    CHECK(pointer_wants_hold() && pointer_wants_hidden());
+    call1(I_user32_GetClipCursor, got);
+    CHECK(rd32(got) == 0 && rd32(got + 4) == 0 && rd32(got + 8) == 1920 && rd32(got + 12) == 1080);
+    read_messages(0);
+
+    /* held keys: another app gets their key-up events */
+    static const uint16_t w = 'w';
+    for (int busy = 0; busy < 2; busy++) {   /* 1: the game handles its messages only after the player is back */
+        win_key_from_cocoa(h, MAC_W, 1, 0, &w, 1);
+        win_key_from_cocoa(h, MAC_SHIFT, 1, 0, NULL, 0);
+        win_key_from_cocoa(h, MAC_COMMAND, 1, 0, NULL, 0);
+        if (!busy) {
+            read_messages(0);
+            CHECK(key_down('W') && key_down(VK_SHIFT) && key_down(VK_LSHIFT) && key_down(0x5B));
+        }
+        app_leaves(h);
+        CHECK(!user32_key_down('W') && !user32_key_down(VK_SHIFT) && !user32_key_down(VK_LSHIFT) && !user32_key_down(0x5B));
+        if (!busy) CHECK(read_messages('W') == 1);
+        app_returns(h);
+        if (busy) CHECK(read_messages('W') == 1);
+        CHECK(!key_down('W') && !key_down(VK_SHIFT) && !key_down(VK_LSHIFT) && !key_down(0x5B));
+    }
+    /* a key that the player releases before the switch gets no second key-up message */
+    win_key_from_cocoa(h, MAC_W, 1, 0, &w, 1);
+    win_key_from_cocoa(h, MAC_W, 0, 0, NULL, 0);
+    app_leaves(h);
+    app_returns(h);
+    CHECK(read_messages('W') == 1);
+    CHECK(!key_down('W'));
+
+    call1(I_user32_ClipCursor, 0);
+    call1(I_user32_SetCursor, 1);
+    call1(I_user32_DestroyWindow, h);
+}
+
+/* ---------------------------------------------------------------- the registry file */
+/* Each start of the program is a child process, because a process reads the file one time. */
+#define REG_KEY "Software\\RegistryTest"
+static uint32_t reg_read(const char *name, char *text, uint32_t size) {   /* 0: found; the text of the value */
+    uint32_t hk = gcalloc(4), type = gcalloc(4), data = gcalloc(size), n = gcalloc(4);
+    wr32(n, size);
+    uint32_t r = call(I_advapi32_RegOpenKeyExW, 5, (uint32_t[]){0x80000001u, gwstr(REG_KEY), 0, 0x20019, hk});
+    if (!r) r = call(I_advapi32_RegQueryValueExW, 6, (uint32_t[]){rd32(hk), gwstr(name), 0, type, data, n});
+    snprintf(text, size, "%s", r ? "" : (const char *)G(data));
+    return r;
+}
+static void child_registry_write(void) {
+    uint32_t hk = gcalloc(4), a = gstr("first"), b = gstr("second");
+    if (call(I_advapi32_RegCreateKeyExW, 9, (uint32_t[]){0x80000001u, gwstr(REG_KEY), 0, 0, 0, 0xF003F, 0, hk, 0})) _exit(10);
+    if (call(I_advapi32_RegSetValueExW, 6, (uint32_t[]){rd32(hk), gwstr("A"), 0, 3, a, 6})) _exit(11);
+    if (call(I_advapi32_RegSetValueExW, 6, (uint32_t[]){rd32(hk), gwstr("B"), 0, 3, b, 7})) _exit(12);
+    if (call(I_advapi32_RegSetValueExW, 6, (uint32_t[]){rd32(hk), gwstr("Empty"), 0, 3, a, 0})) _exit(13);
+}
+static void child_registry_both(void) {   /* the values A, B and Empty are there */
+    char t[64];
+    if (reg_read("A", t, sizeof t) || strcmp(t, "first")) _exit(20);
+    if (reg_read("B", t, sizeof t) || strcmp(t, "second")) _exit(21);
+    if (reg_read("Empty", t, sizeof t)) _exit(22);
+}
+static void child_registry_first(void) {   /* only the value A is there */
+    char t[64];
+    if (reg_read("A", t, sizeof t) || strcmp(t, "first")) _exit(30);
+    if (reg_read("B", t, sizeof t) == 0) _exit(31);
+}
+static void child_registry_none(void) {   /* the program goes on without a value */
+    char t[64];
+    if (reg_read("A", t, sizeof t) == 0) _exit(40);
+}
+static size_t read_all(const char *path, char *buf, size_t size) {
+    FILE *f = fopen(path, "r");
+    size_t n = f ? fread(buf, 1, size, f) : 0;
+    if (f) fclose(f);
+    return n;
+}
+static void write_all(const char *path, const char *buf, size_t n) {
+    FILE *f = fopen(path, "w");
+    CHECK(f && fwrite(buf, 1, n, f) == n);
+    if (f) fclose(f);
+}
+static void test_registry(void) {
+    char path[1100], keep[1100], good[4096], now[4096];
+    snprintf(path, sizeof path, "%s/registry.txt", rt_data_root());
+    snprintf(keep, sizeof keep, "%s/registry.damaged.txt", rt_data_root());
+    CHECK(access(path, F_OK) != 0);
+    CHECK(exit_status_of(child_registry_write) == 0);
+    CHECK(exit_status_of(child_registry_both) == 0);
+    CHECK(access(keep, F_OK) != 0);
+    size_t n = read_all(path, good, sizeof good - 1);
+    good[n] = 0;
+    char *b = strstr(good, " 42 ");   /* the name B of the second value, in hex digits */
+    CHECK(n > 0 && n < sizeof good - 1 && b != NULL);
+    if (!b) return;
+    char *line = b;
+    while (line > good && line[-1] != '\n') line--;
+    char *end = strchr(b, '\n');
+
+    /* the file ends in the middle of the value B (after an even number of digits), zero bytes, a digit that is not a
+     * hex digit, and a file with only zero bytes */
+    char bad[4][4096];
+    size_t size[4] = {(size_t)(end - good) - 4, n, n, 8};
+    for (int k = 0; k < 4; k++) memcpy(bad[k], good, sizeof good);
+    memset(bad[1] + (line - good) + 10, 0, 6);
+    bad[2][end - good - 1] = '?';
+    memset(bad[3], 0, 8);
+    for (int k = 0; k < 4; k++) {
+        write_all(path, bad[k], size[k]);
+        CHECK(exit_status_of(k < 3 ? child_registry_first : child_registry_none) == 0);
+        CHECK(read_all(keep, now, sizeof now) == size[k] && !memcmp(now, bad[k], size[k]));   /* the damaged file is kept */
+        unlink(keep);
+        CHECK(exit_status_of(k < 3 ? child_registry_first : child_registry_none) == 0);       /* the next start */
+        CHECK(access(keep, F_OK) != 0);                                                       /* finds a good file */
+    }
+    unlink(path);
+}
+
 /* ---------------------------------------------------------------- display modes */
 /* The filter of the game (0xf0ad70): the shape of a mode is one of these. The frame of that function is in guest memory:
  * the hook changes the value that the game compares. */
@@ -632,6 +807,8 @@ int main(void) {
         {"module files outside the game folder", test_system_files},
         {"x86 translator", test_translator},
         {"mouse and pointer", test_mouse},
+        {"app switch", test_app_switch},
+        {"registry file", test_registry},
         {"display modes", test_modes},
         {"MTSR2.2 upscaler", test_mtsr},
         {"graphics failures", test_graphics_error},

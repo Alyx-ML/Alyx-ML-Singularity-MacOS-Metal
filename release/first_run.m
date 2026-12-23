@@ -39,6 +39,7 @@ static void run_until(bool (^cond)(void)) {
 static NSString *data_root(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/SingularityMac"];
 }
+static NSString *build_dir(void) { return [data_root() stringByAppendingPathComponent:@"Build"]; }
 static NSString *app_dir(void) { return [data_root() stringByAppendingPathComponent:@"App"]; }
 static NSString *game_app(void) { return [app_dir() stringByAppendingPathComponent:@"Singularity.app"]; }
 static NSString *stamp_path(void) { return [app_dir() stringByAppendingPathComponent:@"release.txt"]; }
@@ -111,11 +112,11 @@ static NSString *choose_game_folder(void) {
 
 /* ---------------------------------------------------------------- the build window */
 
-@interface Builder : NSObject <NSWindowDelegate>
+@interface Builder : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property(nonatomic) NSWindow *window;
 @property(nonatomic) NSTextField *step;
 @property(nonatomic) NSProgressIndicator *spinner;
-@property(nonatomic) pid_t pid;
+@property(nonatomic) pid_t pid;   /* the installer and its process group; 0: it does not run */
 @property(nonatomic) int status;
 @property(nonatomic) NSMutableString *output;
 @property(nonatomic) NSMutableData *pending;
@@ -159,6 +160,7 @@ static NSString *choose_game_folder(void) {
     self.window.contentView = stack;
     [self.window setContentSize:stack.fittingSize];
     [self.window center];
+    NSApp.delegate = self;
     [NSApp activate];
     [self.window makeKeyAndOrderFront:nil];
 }
@@ -206,12 +208,26 @@ static NSString *choose_game_folder(void) {
     return NO;
 }
 
+/* Quit (the Dock, or a logout) during the build: the same as Cancel. The app ends when this method returns, so it waits
+   here until the installer and all its programs have stopped, and then removes the part build. */
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+    (void)app;
+    if (self.pid <= 0) return NSTerminateNow;
+    [self cancel:nil];
+    for (int ms = 0; ms < 10000 && kill(-self.pid, 0) == 0; ms += 10) {
+        if (ms == 5000) kill(-self.pid, SIGKILL);   /* a program that did not stop at SIGTERM */
+        usleep(10000);
+    }
+    [NSFileManager.defaultManager removeItemAtPath:build_dir() error:nil];
+    return NSTerminateNow;
+}
+
 /* Copy the source code to a folder that the build can write, run install.sh with the game folder, and wait. The
    result is nil on success, else the reason. */
 - (NSString *)runWithGame:(NSString *)game {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *src = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Source"];
-    NSString *work = [data_root() stringByAppendingPathComponent:@"Build"];
+    NSString *work = build_dir();
     NSError *err = nil;
     self.output = [NSMutableString new];
     self.pending = [NSMutableData new];
@@ -279,6 +295,7 @@ static NSString *choose_game_folder(void) {
       });
     });
     run_until(^bool { return self.finished && eof; });
+    self.pid = 0;
     if (self.pending.length > 0) {
         NSString *l = [[NSString alloc] initWithData:self.pending encoding:NSUTF8StringEncoding];
         [self line:l != nil ? l : @""];

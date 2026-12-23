@@ -92,8 +92,7 @@ void cocoa_primary_px(int *w, int *h) {
     cocoa_pointer_update();
     win_from_cocoa(0, WM_ACTIVATEAPP, 1, 0);
 }
-/* Another app is active: as on Windows, the cursor clip of the game ends (win_from_cocoa; the game sets it again when
- * it is active again), and the game no longer hides, holds or moves the pointer (cocoa_pointer_update,
+/* Another app is active: the game no longer hides, holds, clips or moves the pointer (cocoa_pointer_update,
  * cocoa_set_cursor_pos). */
 - (void)applicationDidResignActive:(NSNotification *)n {
     atomic_store(&g_foreground, 0);
@@ -263,6 +262,13 @@ static void guest_client(RTWindow *w, int *x, int *y, int *cw, int *ch) {
     mac_to_px(client_screen_rect(w), x, y, cw, ch);
 }
 static void layout(RTWindow *w, int x, int y, int cw, int ch);
+/* The modifier keys that the player already holds when the window gets the keyboard: macOS sends flagsChanged: only for
+ * the next change of a key. The window lost its other keys before (win_from_cocoa), and a held key repeats. */
+static void press_held_modifiers(uint32_t hwnd) {
+    static const uint16_t mods[] = { 0x38, 0x3C, 0x3B, 0x3E, 0x3A, 0x3D, 0x37, 0x36 };   /* left, right: Shift, Control, Option, Command */
+    for (size_t i = 0; i < sizeof mods / sizeof *mods; i++)
+        if (CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, mods[i])) win_key_from_cocoa(hwnd, mods[i], 1, 0, NULL, 0);
+}
 @implementation RTWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
@@ -273,7 +279,7 @@ static void layout(RTWindow *w, int x, int y, int cw, int ch);
 - (void)windowDidMove:(NSNotification *)n { win_from_cocoa(self.hwnd, WM_MOVE, 0, [self clientOrigin]); }
 - (void)windowDidMiniaturize:(NSNotification *)n { win_from_cocoa(self.hwnd, WM_SIZE, 1, 0); }
 - (void)windowDidDeminiaturize:(NSNotification *)n { win_from_cocoa(self.hwnd, WM_SIZE, 0, [self clientSize]); }
-- (void)windowDidBecomeKey:(NSNotification *)n { g_key = 1; cocoa_pointer_update(); update_presentation(); win_from_cocoa(self.hwnd, WM_ACTIVATE, 1, 0); win_from_cocoa(self.hwnd, WM_SETFOCUS, 0, 0); }
+- (void)windowDidBecomeKey:(NSNotification *)n { g_key = 1; cocoa_pointer_update(); update_presentation(); win_from_cocoa(self.hwnd, WM_ACTIVATE, 1, 0); win_from_cocoa(self.hwnd, WM_SETFOCUS, 0, 0); press_held_modifiers(self.hwnd); }
 - (void)windowDidResignKey:(NSNotification *)n { g_key = 0; cocoa_pointer_update(); win_from_cocoa(self.hwnd, WM_ACTIVATE, 0, 0); win_from_cocoa(self.hwnd, WM_KILLFOCUS, 0, 0); }
 @end
 /* WM_CLOSE to every game window (main thread); returns the number of windows */

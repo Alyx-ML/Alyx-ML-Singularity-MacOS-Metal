@@ -191,12 +191,12 @@ endif
 	codesign --force --sign - $(APP)
 
 clean:
-	rm -rf $(OBJ) build/libgame.a build/Singularity build/Singularity.app build/AppIcon.png build/rt_tests
+	rm -rf $(OBJ) build/libgame.a build/Singularity build/Singularity.app build/AppIcon.png build/rt_tests build/first_run_tests
 
 .PHONY: all gen genobj app app-check clean
 
-# Automated tests (make test): test-install tests the installer checks, tests/rt_tests.c tests the runtime, and tests/xlat_cases.py makes its test cases of
-# the x86 translator. The tests need no game files and no translated game code. The test program links the runtime
+# Automated tests (make test): test-install tests the installer checks, tests/first_run_tests.m tests the installer app of
+# a release, tests/rt_tests.c tests the runtime, and tests/xlat_cases.py makes its test cases of the x86 translator. The tests need no game files and no translated game code. The test program links the runtime
 # without main.m, and with a copy of rt.c that writes no log. PYTHON must have the package capstone.
 TEST_OBJ := $(filter-out $(OBJ)/rt/main.o $(OBJ)/rt/rt.o,$(RT_OBJ)) $(OBJ)/test/rt.o $(OBJ)/test/rt_tests.o \
             $(OBJ)/test/xlat_cases.o $(OBJ)/test/mtsr_tests.o
@@ -217,7 +217,12 @@ $(OBJ)/test/mtsr_tests.o: tests/mtsr_tests.mm runtime/*.h $(MTSR_DIR)/include/Ne
 	$(CXX) $(RT_CXXFLAGS) -fobjc-arc -I$(MTSR_DIR)/include -c $< -o $@
 build/rt_tests: $(TEST_OBJ) $(MTSR_LIB)
 	$(CC) $(ARCH) -o $@ $(TEST_OBJ) $(MTSR_LIB) $(FRAMEWORKS) -lc++
-test: test-install build/rt_tests
+# tests/first_run_tests.m: Quit and Cancel in the installer app of a release
+build/first_run_tests: tests/first_run_tests.m release/first_run.m
+	@mkdir -p $(dir $@)
+	$(CC) $(ARCH) -O2 -std=gnu11 -Wall -Wextra -fobjc-arc -o $@ tests/first_run_tests.m -framework Cocoa
+test: test-install build/first_run_tests build/rt_tests
+	build/first_run_tests
 	build/rt_tests
 
 # the checks that must stop before the long build: a missing destination (install.sh) and a game folder without the icon

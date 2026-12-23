@@ -1,7 +1,8 @@
 /* advapi32.dll: registry, CryptoAPI random numbers, user name, event log.
  *
  * Registry: one store for all predefined roots, kept in memory and written to
- * <data root>/registry.txt after every change (written to a temporary file, then renamed).
+ * <data root>/registry.txt after every change (written to a temporary file, then renamed). When lines of the file are
+ * damaged at the start, the program keeps that file as registry.damaged.txt and goes on with the other lines.
  * File format, one record per line, every field hex-encoded UTF-8 or bytes:
  *   K <path>                          a key ("HKEY_LOCAL_MACHINE\SOFTWARE\...")
  *   V <path> <name> <type> <data>     a value
@@ -9,6 +10,7 @@
 #include "handles.h"
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,12 +54,12 @@ static void hex_out(FILE *f, const uint8_t *p, size_t n) {
     if (!n) { fputc('-', f); return; }
     for (size_t i = 0; i < n; i++) fprintf(f, "%02x", p[i]);
 }
-static uint8_t *hex_in(const char *s, size_t *n) {
+static uint8_t *hex_in(const char *s, size_t *n) {   /* NULL: not hex digits */
     if (!strcmp(s, "-")) { *n = 0; return calloc(1, 1); }
     size_t L = strlen(s);
-    if (L % 2) return NULL;
+    if (L % 2 || strspn(s, "0123456789abcdefABCDEF") != L) return NULL;
     uint8_t *o = malloc(L / 2 + 1);
-    if (!o) return NULL;
+    if (!o) rt_fatal("out of memory for the registry");
     for (size_t i = 0; i < L / 2; i++) {
         unsigned v;
         if (sscanf(s + 2 * i, "%2x", &v) != 1) { free(o); return NULL; }
@@ -121,31 +123,48 @@ static void load(void) {   /* rmu held */
     read_file();
     add_system_values();
 }
+/* One line of the file; false: the line is damaged. save() ends each line with a line feed, so a line without one is cut
+ * off, and its last field can be too short. */
+static bool read_line(char *line, size_t len) {   /* rmu held */
+    if (line[len - 1] != '\n') return false;
+    line[--len] = 0;
+    if (strlen(line) != len) return false;   /* a zero byte */
+    if (!len) return true;
+    char *f1 = strtok(line, " "), *f2 = strtok(NULL, " "), *f3 = strtok(NULL, " "), *f4 = strtok(NULL, " "), *f5 = strtok(NULL, " ");
+    size_t n;
+    if (f1 && !strcmp(f1, "K") && f2) {
+        char *p = (char *)hex_in(f2, &n);
+        if (!p) return false;
+        if (!add_key(p)) rt_fatal("the registry is full");
+        free(p);
+        return true;
+    }
+    if (!f1 || strcmp(f1, "V") || !f5) return false;
+    char *end, *p = (char *)hex_in(f2, &n), *nm = (char *)hex_in(f3, &n);
+    uint32_t type = (uint32_t)strtoul(f4, &end, 16);
+    uint8_t *d = hex_in(f5, &n);
+    if (!p || !nm || !d || *end) { free(p); free(nm); free(d); return false; }
+    if (nvals == MAXVALS || !add_key(p)) rt_fatal("the registry is full");
+    vals[nvals++] = (Val){ p, nm, type, (uint32_t)n, d };
+    return true;
+}
+static bool save(void);
 static void read_file(void) {   /* rmu held */
     snprintf(reg_file, sizeof reg_file, "%s/registry.txt", rt_data_root());
     FILE *f = fopen(reg_file, "r");
     if (!f) { if (errno != ENOENT) rt_fatal("cannot read the registry file %s: %s", reg_file, strerror(errno)); return; }
-    char *line = NULL; size_t cap = 0; ssize_t len; int ln = 0;
-    while ((len = getline(&line, &cap, f)) > 0) {
-        ln++;
-        if (line[len - 1] == '\n') line[--len] = 0;
-        if (!len) continue;
-        char *f1 = strtok(line, " "), *f2 = strtok(NULL, " "), *f3 = strtok(NULL, " "), *f4 = strtok(NULL, " "), *f5 = strtok(NULL, " ");
-        size_t n;
-        if (f1 && !strcmp(f1, "K") && f2) {
-            char *p = (char *)hex_in(f2, &n);
-            if (!p || !add_key(p)) rt_fatal("registry file %s line %d is not valid", reg_file, ln);
-            free(p);
-        } else if (f1 && !strcmp(f1, "V") && f5 && nvals < MAXVALS) {
-            size_t pn, nn, dn;
-            char *p = (char *)hex_in(f2, &pn), *nm = (char *)hex_in(f3, &nn);
-            uint8_t *d = hex_in(f5, &dn);
-            if (!p || !nm || !d || !add_key(p)) rt_fatal("registry file %s line %d is not valid", reg_file, ln);
-            vals[nvals++] = (Val){ p, nm, (uint32_t)strtoul(f4, NULL, 16), (uint32_t)dn, d };
-        } else rt_fatal("registry file %s line %d is not valid", reg_file, ln);
-    }
+    char *line = NULL; size_t cap = 0; ssize_t len; int damaged = 0;
+    while ((len = getline(&line, &cap, f)) > 0) if (!read_line(line, (size_t)len)) damaged++;
+    if (ferror(f)) rt_fatal("cannot read the registry file %s: %s", reg_file, strerror(errno));
     free(line);
     fclose(f);
+    if (!damaged) return;
+    char keep[1300];
+    snprintf(keep, sizeof keep, "%s/registry.damaged.txt", rt_data_root());
+    if (rename(reg_file, keep) != 0) { rt_log("[advapi32] cannot rename the damaged registry file %s: %s", reg_file, strerror(errno)); return; }
+    rt_log("[advapi32] %d lines of the registry file are damaged: the file is now %s, and the other lines are in use (%d keys, %d values)",
+           damaged, keep, nkeys, nvals);
+    save();
 }
 static bool save(void) {   /* rmu held */
     char tmp[1300];
@@ -159,7 +178,8 @@ static bool save(void) {   /* rmu held */
         fputc(' ', f); hex_out(f, (const uint8_t *)v->name, strlen(v->name));
         fprintf(f, " %x ", v->type); hex_out(f, v->data, v->size); fputc('\n', f);
     }
-    bool ok = !ferror(f);
+    /* the data must be on the disk before the new name is: a power loss must not leave an empty or part file */
+    bool ok = !ferror(f) && fflush(f) == 0 && (fcntl(fileno(f), F_BARRIERFSYNC) != -1 || fsync(fileno(f)) == 0);
     if (fclose(f) != 0) ok = false;
     if (!ok || rename(tmp, reg_file) != 0) { rt_log("[advapi32] cannot write the registry file %s", reg_file); unlink(tmp); return false; }
     return true;

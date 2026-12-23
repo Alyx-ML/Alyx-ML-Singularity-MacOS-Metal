@@ -568,8 +568,8 @@ static NSView *panel(NSStackView *content, CGFloat width) {
 
     restore = [NSButton buttonWithTitle:@"Restore Defaults" target:self action:@selector(restore:)];
     restore.controlSize = NSControlSizeLarge;
-    versionNote = text_label(@"The game uses these settings when it starts. The Video options menu of the game has "
-                             @"them too, but not Sharpening and Frame Generation.",
+    versionNote = text_label(@"The game uses these settings when it starts. You can also change them in the game: "
+                             @"select Enhancements in the main menu or the pause menu.",
                              [NSFont systemFontOfSize:11], C_HINT);
     self.banner = text_label(@"", [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], C_WARN);
     self.banner.lineBreakMode = NSLineBreakByWordWrapping;

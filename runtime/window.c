@@ -372,18 +372,20 @@ STDCALL(user32, PostThreadMessageW, 4) {
 int win_post_thread(uint32_t tid, uint32_t msg, uint32_t wp, uint32_t lp) { return rt_thread_exists(tid) ? post(tid, 0, msg, wp, lp) : 0; }
 
 /* messages from AppKit (main thread) */
-static int32_t clip_rect[4]; static int clip_on;   /* ClipCursor */
+/* ClipCursor. The clip stays set while another app is active: pointer.c does not use it then (pointer_set_active). On
+ * Windows the clip ends at an app switch, and the game sets it again when it handles its focus messages. A game that is
+ * busy (it loads a level) handles these messages after the player is back. It then reads its own focus as unchanged and
+ * the whole screen as the clip, which is the clip that it wants in full screen, and does not call ClipCursor. */
+static int32_t clip_rect[4]; static int clip_on;
+static void release_held_keys(uint32_t h);
 void win_from_cocoa(uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp) {
-    if (msg == WM_ACTIVATEAPP && !wp) {   /* the clip ends when another app is active; the game then sets it again */
-        clip_on = 0;
-        pointer_set_clip(0, 0, 0, 0, 0);
-    }
     if (!h) {   /* application-wide: every top-level window */
         for (int i = 0; i < MAXW; i++) if (wins[i] && toplevel(wins[i])) post(wins[i]->tid, wins[i]->hwnd, msg, wp, lp);
         return;
     }
     Win *w = win_get(h);
     if (!w) return;
+    if (msg == WM_ACTIVATE && !wp) release_held_keys(h);   /* the game gets the key messages before this message */
     if (msg == WM_ACTIVATE) { if (wp) g_active = g_focus = h; else if (g_active == h) g_active = g_focus = 0; }
     post(w->tid, h, msg, wp, lp);
 }
@@ -970,9 +972,11 @@ void win_set_key(int vk, int down) {
     static const int mouse_button[7] = { -1, 0, 1, -1, 2, 3, 4 };   /* VK_LBUTTON, RBUTTON, MBUTTON, XBUTTON1/2 */
     if (vk > 0 && vk < 7 && mouse_button[vk] >= 0) di_mouse_button(mouse_button[vk], down);
 }
+static uint8_t held[128];   /* the Mac key codes that AppKit reported as down (main thread) */
 /* a key from AppKit: it waits in the queue of the thread with a low-level hook, or is delivered now */
 void win_key_from_cocoa(uint32_t h, uint16_t mac, int down, int repeat, const uint16_t *chars, int nchars) {
     if (!win_get(h)) return;
+    if (mac < sizeof held) held[mac] = down != 0;
     RawKey k = { mac, down, repeat, nchars > 16 ? 16 : nchars, {0}, h, now_ms() };
     if (k.nchars) memcpy(k.chars, chars, sizeof(uint16_t) * (size_t)k.nchars);
     pthread_mutex_lock(&qmu);
@@ -993,6 +997,13 @@ void win_key_from_cocoa(uint32_t h, uint16_t mac, int down, int repeat, const ui
     }
     pthread_mutex_unlock(&qmu);
     deliver_key(h, &k);
+}
+/* The keyboard goes to another window or app, and the key-up events of the held keys go there too. Windows brings the
+ * key state up to date when the game is active again. The game relies on that: its own function for the lost focus does
+ * nothing, and it sends "released" for a key only when GetKeyState reports the key as up. So each held key is released
+ * here, in the order of the other key messages. */
+static void release_held_keys(uint32_t h) {
+    for (uint16_t mac = 0; mac < sizeof held; mac++) if (held[mac]) win_key_from_cocoa(h, mac, 0, 0, NULL, 0);
 }
 static void deliver_key(uint32_t h, const RawKey *rk) {
     Win *w = win_get(h);
